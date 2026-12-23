@@ -15,6 +15,7 @@ td input[type=text]{min-width:75px}
 button{font:inherit;padding:7px 12px;margin:8px 6px 0 0;border:1px solid #0063a3;border-radius:3px;background:#0063a3;color:#fff;cursor:pointer}
 button.sec{background:#fff;color:#0063a3}button:disabled{opacity:.45;cursor:default}
 :focus-visible{outline:3px solid #fbad26;outline-offset:1px}
+#status{position:sticky;top:0;z-index:1;margin:0 0 8px;padding:8px;background:#e8f1f8;border-left:4px solid #0063a3;overflow-wrap:anywhere}#status.bad{background:#fbeaea;border-color:#ab1f26}
 .bad{color:#ab1f26;font-weight:600}.ok{color:#006638}[hidden]{display:none!important}
 </style>
 </head>
@@ -138,10 +139,13 @@ function setModels(list) {
 }
 
 function buttons() {
-  const usable = !busy && ready && $("ref").value !== "";
-  $("one").disabled = !usable;
-  $("all").disabled = !usable || $("ref").value.startsWith("probe:");
-  $("load").disabled = $("refresh").disabled = busy;
+  for (const id of ["one", "all", "load", "refresh"]) $(id).disabled = busy;
+}
+
+function missing(all) {
+  if (!ready) return "Trimble Connect todavía no ha dado el acceso. Pulsa «Actualizar conjuntos» y acepta el aviso de autorización.";
+  if (!$("ref").value) return "Falta elegir la tolerancia en la lista que está encima de los botones.";
+  if (all && $("ref").value.startsWith("probe:")) return "Con una prueba solo se crea un conjunto. Compruébalo en Trimble Connect y elígelo como tolerancia para crear los demás.";
 }
 
 async function api(path, body) {
@@ -173,7 +177,9 @@ async function loadSets() {
   render();
 }
 
-async function create(list) {
+async function create(list, all) {
+  const problem = missing(all);
+  if (problem) return say(problem, true);
   if (!list.length) return say("No hay parejas marcadas.", true);
   busy = true; buttons();
   let made = 0;
@@ -185,10 +191,14 @@ async function create(list) {
     if (typeof tolerance !== "number") throw new Error("El conjunto de referencia ya no existe");
     for (const p of pairs.filter(p => names.has(p.name) && !p.box.disabled)) {
       say(`Creando ${p.name}…`);
+      if (!p.a.versionId || !p.b.versionId) throw new Error(`Trimble no indicó la versión de los modelos de ${p.name}`);
       await api("/clashsets", { name: p.name, type: "CLASH", tolerance, ignoreSameDiscipline: false, models: [p.a.versionId, p.b.versionId] });
       p.state.textContent = "Creado"; p.state.className = "ok"; p.box.checked = false; p.box.disabled = true; made++;
     }
-    say(`Conjuntos creados: ${made}. Comprueba la tolerancia en la pestaña de choques. Si es 2 mm, pulsa «Actualizar conjuntos» y elige ese conjunto para crear los demás.`);
+    await loadSets();                      // confirma en Trimble, no solo por la respuesta
+    const saved = existing.filter(c => names.has(c.name));
+    if (saved.length < names.size) throw new Error(`Trimble respondió sin error, pero solo aparecen ${saved.length} de ${names.size} conjuntos`);
+    say(`Conjuntos creados: ${made}. Trimble guardó «${saved[0].name}» con tolerancia ${saved[0].tolerance}. Compruébala en la pestaña de choques; si es 2 mm, elige ese conjunto como tolerancia para crear los demás.`);
   } catch (e) {
     say(`Se detuvo después de crear ${made}. ${e.message}. Pulsa «Actualizar conjuntos» antes de reintentar.`, true);
   }
@@ -214,14 +224,13 @@ const readModels = async () => setModels(ws ? await ws.viewer.getModels("loaded"
 
 $("load").onclick = () => guarded(readModels);
 $("exclude").onchange = render;
-$("ref").onchange = buttons;
 const requestAccess = async () => useToken(await ws.extension.requestPermission("accesstoken"));
 $("refresh").onclick = () => guarded(async () => {
   await requestAccess();
   if (ready) { await loadSets(); say("Conjuntos actualizados."); }
 });
-$("one").onclick = () => create(pairs.filter(p => p.box.checked).slice(0, 1));
-$("all").onclick = () => create(pairs.filter(p => p.box.checked));
+$("one").onclick = () => create(pairs.filter(p => p.box.checked).slice(0, 1), false);
+$("all").onclick = () => create(pairs.filter(p => p.box.checked), true);
 $("copy").onclick = () => guarded(async () => { await navigator.clipboard.writeText(pairs.map(p => p.name).join("\n")); say("Lista copiada."); });
 
 guarded(async () => {
