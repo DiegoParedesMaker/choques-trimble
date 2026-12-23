@@ -16,6 +16,7 @@ button{font:inherit;padding:7px 12px;margin:8px 6px 0 0;border:1px solid #0063a3
 button.sec{background:#fff;color:#0063a3}button:disabled{opacity:.45;cursor:default}
 :focus-visible{outline:3px solid #fbad26;outline-offset:1px}
 #status{position:sticky;top:0;z-index:1;margin:0 0 8px;padding:8px;background:#e8f1f8;border-left:4px solid #0063a3;overflow-wrap:anywhere}#status.bad{background:#fbeaea;border-color:#ab1f26}
+summary{cursor:pointer;font-weight:600;padding:6px 0}details ul{margin:0 0 8px;padding-left:20px}
 .bad{color:#ab1f26;font-weight:600}.ok{color:#006638}[hidden]{display:none!important}
 </style>
 </head>
@@ -45,6 +46,15 @@ button.sec{background:#fff;color:#0063a3}button:disabled{opacity:.45;cursor:defa
   <button id="refresh" class="sec">Actualizar conjuntos</button>
   <button id="one" disabled>Crear solo el primero</button>
   <button id="all" disabled>Crear los marcados</button>
+  <button id="outdated" class="sec" hidden>Marcar los que cambiaron de versión</button>
+  <button id="clean" class="sec" hidden></button>
+  <div id="confirm" hidden>
+    <p class="bad">Se borrarán de Trimble Connect estos conjuntos, con sus choques. No se puede deshacer.</p>
+    <ul id="old"></ul>
+    <button id="yes">Sí, borrarlos</button><button id="no" class="sec">Cancelar</button>
+  </div>
+  <h2>Conjuntos del proyecto por edificio</h2>
+  <div id="groups"></div>
 </section>
 
 <script src="https://cdn.jsdelivr.net/npm/trimble-connect-workspace-api@0.3.40/dist/iife/trimbleconnect.workspace.api.js" integrity="sha384-lFiNt/56q6HnUNbuy0WHO3NP6BkQjY4EH8+5eELYVfnhkB42snRTmSa3UOAlX9gg" crossorigin="anonymous"></script>
@@ -87,6 +97,31 @@ function makePairs(models, excluded) {
   return pairs;
 }
 
+// La API no recalcula un conjunto con otra versión del modelo: se crea «… - v1», «… - v2» y se conserva el anterior.
+function applyRevision(pair, sets) {
+  const base = norm(pair.name);
+  const revision = c => {
+    const name = norm(c.name);
+    if (name === base) return 0;
+    const m = name.startsWith(base + " - V") && name.slice(base.length + 4).match(/^\d+$/);
+    return m ? Number(m[0]) : -1;
+  };
+  const [last, ...older] = sets.filter(c => revision(c) >= 0).sort((a, b) => revision(b) - revision(a));
+  if (!last) return;
+  pair.older = older.filter(c => revision(c) < revision(last));
+  const { a, b } = pair;
+  pair.last = last;
+  pair.outdated = [a, b].every(m => last.files?.includes(m.id)) && ![a, b].every(m => last.models?.includes(m.versionId));
+  if (pair.outdated) pair.name += ` - v${revision(last) + 1}`;
+}
+
+function setBuilding(name) {
+  const ours = norm(name).match(/^\S+ VS \S+ - ([^-]+?)(?: - .*)?$/);
+  if (ours) return building(ours[1]);
+  const tokens = norm(name).match(/\b(?!V\d)[A-Z]+ ?\d+\b/g);   // p. ej. «… T01 v1»
+  return tokens ? building(tokens.at(-1)) : "Sin edificio en el nombre";
+}
+
 const $ = id => document.getElementById(id);
 const say = (text, bad) => { $("status").textContent = text; $("status").className = bad ? "bad" : ""; };
 let ws, project, token, apiBase, models = [], pairs = [], existing = [], busy = false, ready = false;
@@ -94,21 +129,43 @@ let ws, project, token, apiBase, models = [], pairs = [], existing = [], busy = 
 function render() {
   const excluded = norm($("exclude").value).split(",").map(s => s.trim()).filter(Boolean);
   pairs = makePairs(models, excluded);
+  pairs.forEach(p => applyRevision(p, existing));
   $("count").textContent = `Parejas (${pairs.length})`;
   $("pairs").replaceChildren(...pairs.map(p => {
-    const done = existing.find(c => norm(c.name) === norm(p.name));
+    const done = p.last && !p.outdated;
     const long = p.name.length > 255;
     const tr = document.createElement("tr");
     const box = document.createElement("input");
     box.type = "checkbox"; box.setAttribute("aria-label", p.name);
-    box.disabled = !!done || p.duplicate || long; box.checked = !box.disabled;
+    box.disabled = !!done || p.duplicate || long; box.checked = !box.disabled && !p.outdated;
     p.box = box; p.state = document.createElement("span");
-    p.state.textContent = p.duplicate ? "Nombre repetido: completa el sistema" : long ? "Nombre de más de 255 caracteres" : done ? `Ya existe (${done.tolerance} mm)` : "Pendiente";
+    p.state.textContent = p.duplicate ? "Nombre repetido: completa el sistema" : long ? "Nombre de más de 255 caracteres" : done ? `Ya existe (${p.last.tolerance} mm)` : p.outdated ? "Cambió un modelo: márcalo para crear la nueva versión" : "Pendiente";
     p.state.className = p.duplicate || long ? "bad" : "";
     [box, p.name, p.state].forEach(x => { const td = document.createElement("td"); td.append(x); tr.append(td); });
     return tr;
   }));
+  const old = pairs.flatMap(p => p.older || []);
+  $("clean").hidden = !old.length; $("confirm").hidden = true;
+  $("clean").textContent = `Borrar versiones anteriores (${old.length})`;
+  $("outdated").hidden = !pairs.some(p => p.outdated);
+  renderGroups();
   buttons();
+}
+
+function renderGroups() {
+  const open = new Set([...$("groups").querySelectorAll("details[open]")].map(d => d.dataset.building));
+  const groups = Map.groupBy(existing, c => setBuilding(c.name));
+  const compare = (a, b) => a.localeCompare(b, "es", { numeric: true });
+  $("groups").replaceChildren(...[...groups].sort((a, b) => compare(a[0], b[0])).map(([name, sets]) => {
+    const details = document.createElement("details"), summary = document.createElement("summary"), list = document.createElement("ul");
+    details.dataset.building = name; details.open = open.has(name);
+    summary.textContent = `${name}: ${sets.length} conjuntos, ${sets.reduce((n, c) => n + (c.count || 0), 0)} choques`;
+    list.append(...sets.sort((a, b) => compare(a.name, b.name)).map(c => {
+      const li = document.createElement("li"); li.textContent = `${c.name}: ${c.count ?? "sin dato de"} choques`; return li;
+    }));
+    details.append(summary, list);
+    return details;
+  }));
 }
 
 function renderModels() {
@@ -131,12 +188,13 @@ function renderModels() {
 }
 
 function setModels(list) {
-  models = list.filter(m => /\.ifc$/i.test(m.name.trim())).map(m => ({ ...m, ...parse(m.name) }));
+  const edited = new Map(models.map(({ name, code, building, system }) => [name, { code, building, system }]));
+  models = list.filter(m => /\.ifc$/i.test(m.name.trim())).map(m => ({ ...m, ...(edited.get(m.name) || parse(m.name)) }));
   renderModels(); render();
 }
 
 function buttons() {
-  for (const id of ["one", "all", "load", "refresh"]) $(id).disabled = busy;
+  for (const id of ["one", "all", "load", "refresh", "clean", "yes"]) $(id).disabled = busy;
 }
 
 // La API no documenta la unidad: comprobado en Trimble Connect el 2026-12-23, usa milímetros.
@@ -147,15 +205,15 @@ function missing() {
   if (!(tolerance() >= 0)) return "Escribe la tolerancia en milímetros.";
 }
 
-async function api(path, body) {
+async function api(path, body, method = body ? "POST" : "GET") {
   const r = await fetch(apiBase + path, {
-    method: body ? "POST" : "GET",
+    method,
     headers: { Authorization: "Bearer " + token, ...(body && { "Content-Type": "application/json" }) },
     body: body && JSON.stringify(body)
   });
   if (r.status === 401) throw new Error("Trimble no aceptó la sesión. Pulsa «Actualizar conjuntos» para pedir el acceso otra vez");
   if (!r.ok) throw new Error(`Trimble respondió ${r.status}: ${(await r.text()).slice(0, 200)}`);
-  return r.json();
+  return r.status === 204 ? null : r.json();
 }
 
 async function findRegion() {
@@ -197,6 +255,31 @@ async function create(list) {
   busy = false; buttons();
 }
 
+let toDelete = [];
+function askDelete() {
+  toDelete = pairs.flatMap(p => p.older || []);
+  $("old").replaceChildren(...toDelete.map(c => { const li = document.createElement("li"); li.textContent = c.name; return li; }));
+  $("confirm").hidden = false; $("no").focus();
+}
+
+async function removeOld() {
+  const approved = new Set(toDelete.map(c => c.id));
+  busy = true; buttons();
+  let gone = 0;
+  try {
+    await loadSets();                      // solo se borra lo confirmado que aún tenga una versión más nueva
+    for (const c of pairs.flatMap(p => p.older || []).filter(c => approved.has(c.id))) {
+      say(`Borrando ${c.name}…`);
+      await api("/clashsets/" + encodeURIComponent(c.id), undefined, "DELETE"); gone++;
+    }
+    await loadSets();
+    say(`Conjuntos anteriores borrados: ${gone}. Recarga la página para ver el cambio en la pestaña de choques.`);
+  } catch (e) {
+    say(`Se detuvo después de borrar ${gone}. ${e.message}. Pulsa «Actualizar conjuntos».`, true);
+  }
+  busy = false; buttons();
+}
+
 async function guarded(fn) { try { await fn(); } catch (e) { say(e.message, true); } }
 
 // Trimble responde «pending» o «denied» por la misma vía que el token (JWT), también en el evento.
@@ -219,10 +302,14 @@ $("exclude").onchange = render;
 const requestAccess = async () => useToken(await ws.extension.requestPermission("accesstoken"));
 $("refresh").onclick = () => guarded(async () => {
   await requestAccess();
-  if (ready) { await loadSets(); say("Conjuntos actualizados."); }
+  if (ready) { await readModels(); await loadSets(); say("Conjuntos actualizados."); }
 });
 $("one").onclick = () => create(pairs.filter(p => p.box.checked).slice(0, 1));
 $("all").onclick = () => create(pairs.filter(p => p.box.checked));
+$("outdated").onclick = () => pairs.forEach(p => { if (p.outdated && !p.box.disabled) p.box.checked = true; });
+$("clean").onclick = askDelete;
+$("yes").onclick = removeOld;
+$("no").onclick = () => { $("confirm").hidden = true; $("clean").focus(); };
 $("copy").onclick = () => guarded(async () => { await navigator.clipboard.writeText(pairs.map(p => p.name).join("\n")); say("Lista copiada."); });
 
 guarded(async () => {
