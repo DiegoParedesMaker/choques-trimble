@@ -91,7 +91,7 @@ function makePairs(models, excluded) {
 
 const $ = id => document.getElementById(id);
 const say = (text, bad) => { $("status").textContent = text; $("status").className = bad ? "bad" : ""; };
-let ws, project, token, apiBase, models = [], pairs = [], existing = [], busy = false;
+let ws, project, token, apiBase, models = [], pairs = [], existing = [], busy = false, ready = false;
 
 function render() {
   const excluded = norm($("exclude").value).split(",").map(s => s.trim()).filter(Boolean);
@@ -138,9 +138,9 @@ function setModels(list) {
 }
 
 function buttons() {
-  const ready = !busy && token && $("ref").value !== "";
-  $("one").disabled = !ready;
-  $("all").disabled = !ready || $("ref").value.startsWith("probe:");
+  const usable = !busy && ready && $("ref").value !== "";
+  $("one").disabled = !usable;
+  $("all").disabled = !usable || $("ref").value.startsWith("probe:");
   $("load").disabled = $("refresh").disabled = busy;
 }
 
@@ -150,6 +150,7 @@ async function api(path, body) {
     headers: { Authorization: "Bearer " + token, ...(body && { "Content-Type": "application/json" }) },
     body: body && JSON.stringify(body)
   });
+  if (r.status === 401) throw new Error("Trimble no aceptó la sesión. Pulsa «Actualizar conjuntos» para pedir el acceso otra vez");
   if (!r.ok) throw new Error(`Trimble respondió ${r.status}: ${(await r.text()).slice(0, 200)}`);
   return r.json();
 }
@@ -196,11 +197,15 @@ async function create(list) {
 
 async function guarded(fn) { try { await fn(); } catch (e) { say(e.message, true); } }
 
+// Trimble responde «pending» o «denied» por la misma vía que el token (JWT), también en el evento.
 async function useToken(value) {
-  const first = !token;
+  if (value === "pending") return say("Autoriza el acceso cuando Trimble Connect lo pida.");
+  if (value === "denied") throw new Error("Acceso denegado. Restablécelo en la configuración de la extensión.");
+  if (!/^[^.\s]+\.[^.\s]+\.[^.\s]+$/.test(value)) throw new Error("Trimble Connect no entregó un acceso válido.");
   token = value;
-  if (!first) return;
+  if (ready) return;
   await findRegion(); await loadSets();
+  ready = true;
   say("Listo. Elige la tolerancia y crea primero uno solo.");
 }
 
@@ -210,7 +215,11 @@ const readModels = async () => setModels(ws ? await ws.viewer.getModels("loaded"
 $("load").onclick = () => guarded(readModels);
 $("exclude").onchange = render;
 $("ref").onchange = buttons;
-$("refresh").onclick = () => guarded(async () => { await loadSets(); say("Conjuntos actualizados."); });
+const requestAccess = async () => useToken(await ws.extension.requestPermission("accesstoken"));
+$("refresh").onclick = () => guarded(async () => {
+  await requestAccess();
+  if (ready) { await loadSets(); say("Conjuntos actualizados."); }
+});
 $("one").onclick = () => create(pairs.filter(p => p.box.checked).slice(0, 1));
 $("all").onclick = () => create(pairs.filter(p => p.box.checked));
 $("copy").onclick = () => guarded(async () => { await navigator.clipboard.writeText(pairs.map(p => p.name).join("\n")); say("Lista copiada."); });
@@ -226,10 +235,7 @@ guarded(async () => {
   $("create").hidden = false;
   project = await ws.project.getProject();
   await readModels();
-  say("Autoriza el acceso cuando Trimble Connect lo pida.");
-  const answer = await ws.extension.requestPermission("accesstoken");
-  if (answer === "denied") throw new Error("Acceso denegado: no se pueden crear conjuntos.");
-  if (answer !== "pending") await useToken(answer);
+  await requestAccess();
 });
 </script>
 </body>
