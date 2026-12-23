@@ -47,6 +47,7 @@ summary{cursor:pointer;font-weight:600;padding:6px 0}details ul{margin:0 0 8px;p
   <button id="one" disabled>Crear solo el primero</button>
   <button id="all" disabled>Crear los marcados</button>
   <button id="outdated" class="sec" hidden>Marcar los que cambiaron de versión</button>
+  <button id="topics" class="sec">Crear o actualizar incidencias</button>
   <button id="retry" class="sec" hidden></button>
   <button id="clean" class="sec" hidden></button>
   <div id="confirm" hidden>
@@ -108,6 +109,7 @@ const sleep = ms => new Promise(done => setTimeout(done, ms));
 // La API no recalcula un conjunto con otra versión del modelo: se crea «… - v1», «… - v2» y se conserva el anterior.
 function applyRevision(pair, sets) {
   const base = norm(pair.name);
+  pair.title = pair.name;                 // nombre sin versión, estable para la incidencia
   const revision = c => {
     const name = norm(c.name);
     if (name === base) return 0;
@@ -132,7 +134,7 @@ function setBuilding(name) {
 
 const $ = id => document.getElementById(id);
 const say = (text, bad) => { $("status").textContent = text; $("status").className = bad ? "bad" : ""; };
-let ws, project, token, apiBase, models = [], pairs = [], existing = [], busy = false, ready = false;
+let ws, project, token, apiBase, topicBase, models = [], pairs = [], existing = [], busy = false, ready = false;
 
 function render() {
   const excluded = norm($("exclude").value).split(",").map(s => s.trim()).filter(Boolean);
@@ -208,7 +210,7 @@ function setModels(list) {
 }
 
 function buttons() {
-  for (const id of ["one", "all", "load", "refresh", "clean", "yes", "retry", "outdated"]) $(id).disabled = busy;
+  for (const id of ["one", "all", "load", "refresh", "clean", "yes", "retry", "outdated", "topics"]) $(id).disabled = busy;
 }
 
 // La API no documenta la unidad: comprobado en Trimble Connect el 2026-12-23, usa milímetros.
@@ -219,14 +221,19 @@ function missing() {
   if (!(tolerance() >= 0)) return "Escribe la tolerancia en milímetros.";
 }
 
-async function api(path, body, method = body ? "POST" : "GET") {
-  const r = await fetch(apiBase + path, {
+async function request(url, body, method = body ? "POST" : "GET") {
+  const r = await fetch(url, {
     method,
     headers: { Authorization: "Bearer " + token, ...(body && { "Content-Type": "application/json" }) },
     body: body && JSON.stringify(body)
   });
   if (r.status === 401) throw new Error("Trimble no aceptó la sesión. Pulsa «Actualizar conjuntos» para pedir el acceso otra vez");
   if (!r.ok) throw new Error(`Trimble respondió ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  return r;
+}
+
+async function api(path, body, method) {
+  const r = await request(apiBase + path, body, method);
   return r.status === 204 ? null : r.json();
 }
 
@@ -234,9 +241,13 @@ async function findRegion() {
   apiBase = "https://app.connect.trimble.com/tc/api/2.0";
   const region = (await api("/regions")).find(r => r.location === project.location);
   if (!region) throw new Error(`No se reconoce la región del proyecto (${project.location})`);
-  const url = new URL(region["tc-api"]);
-  if (url.protocol !== "https:" || !url.hostname.endsWith(".connect.trimble.com")) throw new Error("Servidor de región inesperado");
-  apiBase = url.origin + "/tc/api/2.0";
+  const origin = key => {
+    const url = new URL(region[key]);
+    if (url.protocol !== "https:" || !url.hostname.endsWith(".connect.trimble.com")) throw new Error("Servidor de región inesperado");
+    return url.origin;
+  };
+  apiBase = origin("tc-api") + "/tc/api/2.0";
+  topicBase = `${origin("topic-api")}/bcf/2.1/projects/${encodeURIComponent(project.id)}/topics`;
 }
 
 async function loadSets() {
@@ -286,9 +297,9 @@ async function create(list) {
   busy = false; buttons();
 }
 
-let toDelete = [], afterConfirm;
+let selected = [], afterConfirm;
 function ask(warning, sets, action) {
-  toDelete = sets; afterConfirm = action;
+  selected = sets; afterConfirm = action;
   $("warning").textContent = warning;
   $("old").replaceChildren(...sets.map(c => { const li = document.createElement("li"); li.textContent = c.name; return li; }));
   $("confirm").hidden = false; $("no").focus();
@@ -297,7 +308,7 @@ function ask(warning, sets, action) {
 async function retryFailed() {
   const problem = missing();
   if (problem) return say(problem, true);
-  const approved = new Set(toDelete.map(c => c.id)), names = new Set();
+  const approved = new Set(selected.map(c => c.id)), names = new Set();
   busy = true; buttons();
   try {
     await loadSets();                      // solo se repite lo confirmado que siga fallido
@@ -316,7 +327,7 @@ async function retryFailed() {
 }
 
 async function removeOld() {
-  const approved = new Set(toDelete.map(c => c.id));
+  const approved = new Set(selected.map(c => c.id));
   busy = true; buttons();
   let gone = 0;
   try {
@@ -329,6 +340,76 @@ async function removeOld() {
     say(`Conjuntos anteriores borrados: ${gone}. Recarga la página para ver el cambio en la pestaña de choques.`);
   } catch (e) {
     say(`Se detuvo después de borrar ${gone}. ${e.message}. Pulsa «Actualizar conjuntos».`, true);
+  }
+  busy = false; buttons();
+}
+
+// Una incidencia por conjunto con choques. Se reconoce por el título, y al actualizar solo cambia su línea «[Choques]».
+const summary = c => `[Choques] ${c.count} choques, tolerancia ${c.tolerance} mm, conjunto «${c.name}».`;
+const describe = (old, line) => /^\[Choques\].*$/m.test(old || "") ? old.replace(/^\[Choques\].*$/m, () => line) : [line, old].filter(Boolean).join("\n\n");
+const TOPIC_FIELDS = ["topic_type", "topic_status", "reference_links", "title", "priority", "index", "labels", "assigned_to", "assigned_to_uuid", "assignees", "stage", "due_date", "marker", "bim_snippet"];
+
+async function readTopics() {
+  const all = [];
+  let url = topicBase + "?top=500";
+  while (url) {
+    const r = await request(url);
+    const page = r.status === 204 ? [] : await r.json();
+    all.push(...page);
+    const next = r.headers.get("next");
+    if (!next && page.length >= 500) throw new Error("El proyecto tiene más de 500 incidencias y no se pueden comprobar todas para evitar duplicados");
+    url = next && new URL(next, topicBase).href;
+    if (url && new URL(url).origin !== new URL(topicBase).origin) throw new Error("Página de incidencias inesperada");
+  }
+  return all;
+}
+
+async function planTopics() {
+  await loadSets();
+  const topics = await readTopics(), plan = [];
+  for (const p of pairs.filter(p => p.last && finished(p.last))) {
+    const found = topics.filter(t => norm(t.title) === norm(p.title)), line = summary(p.last);
+    if (!found.length && p.last.count > 0) plan.push({ name: `Crear: ${p.title} (${p.last.count} choques)`, title: p.title, line, building: p.a.building });
+    for (const t of found) if (!(t.description || "").includes(line)) plan.push({ name: `Actualizar: ${t.title} (${p.last.count} choques)`, topic: t, line });
+  }
+  return plan;
+}
+
+async function prepareTopics() {
+  if (!ready) return say(missing(), true);
+  busy = true; buttons(); say("Revisando choques e incidencias…");
+  try {
+    const plan = await planTopics(), waiting = pairs.filter(p => !p.last || !finished(p.last)).length;
+    const note = waiting ? ` ${waiting} parejas quedan fuera porque aún no tienen un análisis terminado.` : "";
+    if (!plan.length) say("No hay incidencias por crear ni actualizar." + note);
+    else {
+      say("Revisa la lista y confirma." + note);
+      ask("Se guardarán estas incidencias en Trimble Connect, visibles para el proyecto. No se cambian su estado ni sus responsables.", plan, saveTopics);
+    }
+  } catch (e) { say(e.message, true); }
+  busy = false; buttons();
+}
+
+async function saveTopics() {
+  const approved = new Set(selected.map(x => x.name));
+  busy = true; buttons();
+  let saved = 0;
+  try {
+    for (const x of (await planTopics()).filter(x => approved.has(x.name))) {
+      say(`${x.name}…`);
+      if (x.topic) {
+        const body = Object.fromEntries(TOPIC_FIELDS.filter(k => x.topic[k] != null).map(k => [k, x.topic[k]]));
+        await request(`${topicBase}/${encodeURIComponent(x.topic.guid)}`, { ...body, description: describe(x.topic.description, x.line) }, "PUT");
+      } else {
+        // «add» agrega la etiqueta del edificio a la lista del proyecto si aún no existe.
+        await request(topicBase + "?validation=add", { title: x.title, description: x.line, labels: [x.building] });
+      }
+      saved++;
+    }
+    $("confirm").hidden = true;
+    say(`Incidencias guardadas: ${saved}. Recarga la página para verlas en Trimble Connect.`);
+  } catch (e) {
+    say(`Se detuvo después de guardar ${saved} incidencias. ${e.message}. Puedes volver a intentarlo: las guardadas no se repiten.`, true);
   }
   busy = false; buttons();
 }
@@ -360,6 +441,7 @@ $("refresh").onclick = () => guarded(async () => {
 $("one").onclick = () => create(pairs.filter(p => p.box.checked).slice(0, 1));
 $("all").onclick = () => create(pairs.filter(p => p.box.checked));
 $("outdated").onclick = () => pairs.forEach(p => { if (p.outdated && !p.box.disabled) p.box.checked = true; });
+$("topics").onclick = prepareTopics;
 $("clean").onclick = () => ask("Se borrarán de Trimble Connect estos conjuntos, con sus choques. No se puede deshacer.", pairs.flatMap(p => p.older || []), removeOld);
 $("retry").onclick = () => ask("Se borrarán estos conjuntos fallidos y se crearán de nuevo, uno por uno.", failedPairs().map(p => p.last), retryFailed);
 $("yes").onclick = () => afterConfirm();
