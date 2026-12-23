@@ -8,7 +8,7 @@
 body{font:14px/1.4 "Open Sans",system-ui,sans-serif;color:#252a2e;background:#fff;margin:0;padding:12px;max-width:900px}
 h1{font-size:18px;margin:0 0 8px}h2{font-size:15px;margin:18px 0 6px}
 label{display:block;margin:8px 0 2px;font-weight:600}
-input[type=text],select,textarea{font:inherit;width:100%;box-sizing:border-box;padding:5px;border:1px solid #6a6e79;border-radius:3px}
+input[type=text],input[type=number],textarea{font:inherit;width:100%;box-sizing:border-box;padding:5px;border:1px solid #6a6e79;border-radius:3px}
 textarea{min-height:130px}.scroll{overflow-x:auto}
 table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:4px;border-bottom:1px solid #e0e1e9}
 td input[type=text]{min-width:75px}
@@ -40,8 +40,8 @@ button.sec{background:#fff;color:#0063a3}button:disabled{opacity:.45;cursor:defa
 <button id="copy" class="sec">Copiar lista de nombres</button>
 
 <section id="create" hidden>
-  <label for="ref">Tolerancia: haz una prueba o copia la de un conjunto que ya esté bien</label>
-  <select id="ref"></select>
+  <label for="tol">Tolerancia (mm)</label>
+  <input type="number" id="tol" value="2" min="0" step="any">
   <button id="refresh" class="sec">Actualizar conjuntos</button>
   <button id="one" disabled>Crear solo el primero</button>
   <button id="all" disabled>Crear los marcados</button>
@@ -53,9 +53,6 @@ button.sec{background:#fff;color:#0063a3}button:disabled{opacity:.45;cursor:defa
 // Excepciones a la nomenclatura. Ampliar aquí si aparecen otras.
 const DISCIPLINE = { E: "EST" };          // NNNN-E-… (código de una letra)
 const BUILDING = { COM: "COMUNAL" };      // abreviaturas del edificio
-
-// La API no documenta la unidad de la tolerancia: se prueba con un solo conjunto y se comprueba en Trimble Connect.
-const PROBES = [["Prueba A: 2 mm si Trimble usa metros (0.002)", "probe:0.002"], ["Prueba B: 2 mm si Trimble usa milímetros (2)", "probe:2"]];
 
 const norm = s => s.normalize("NFC").toUpperCase().replace(/\s+/g, " ").trim();
 const building = s => {
@@ -99,14 +96,14 @@ function render() {
   pairs = makePairs(models, excluded);
   $("count").textContent = `Parejas (${pairs.length})`;
   $("pairs").replaceChildren(...pairs.map(p => {
-    const done = existing.some(c => norm(c.name) === norm(p.name));
+    const done = existing.find(c => norm(c.name) === norm(p.name));
     const long = p.name.length > 255;
     const tr = document.createElement("tr");
     const box = document.createElement("input");
     box.type = "checkbox"; box.setAttribute("aria-label", p.name);
-    box.disabled = done || p.duplicate || long; box.checked = !box.disabled;
+    box.disabled = !!done || p.duplicate || long; box.checked = !box.disabled;
     p.box = box; p.state = document.createElement("span");
-    p.state.textContent = p.duplicate ? "Nombre repetido: completa el sistema" : long ? "Nombre de más de 255 caracteres" : done ? "Ya existe" : "Pendiente";
+    p.state.textContent = p.duplicate ? "Nombre repetido: completa el sistema" : long ? "Nombre de más de 255 caracteres" : done ? `Ya existe (${done.tolerance} mm)` : "Pendiente";
     p.state.className = p.duplicate || long ? "bad" : "";
     [box, p.name, p.state].forEach(x => { const td = document.createElement("td"); td.append(x); tr.append(td); });
     return tr;
@@ -142,10 +139,12 @@ function buttons() {
   for (const id of ["one", "all", "load", "refresh"]) $(id).disabled = busy;
 }
 
-function missing(all) {
+// La API no documenta la unidad: comprobado en Trimble Connect el 2026-12-23, usa milímetros.
+const tolerance = () => $("tol").valueAsNumber;
+
+function missing() {
   if (!ready) return "Trimble Connect todavía no ha dado el acceso. Pulsa «Actualizar conjuntos» y acepta el aviso de autorización.";
-  if (!$("ref").value) return "Falta elegir la tolerancia en la lista que está encima de los botones.";
-  if (all && $("ref").value.startsWith("probe:")) return "Con una prueba solo se crea un conjunto. Compruébalo en Trimble Connect y elígelo como tolerancia para crear los demás.";
+  if (!(tolerance() >= 0)) return "Escribe la tolerancia en milímetros.";
 }
 
 async function api(path, body) {
@@ -170,15 +169,11 @@ async function findRegion() {
 
 async function loadSets() {
   existing = await api("/clashsets?projectId=" + encodeURIComponent(project.id));
-  const previous = $("ref").value;
-  $("ref").replaceChildren(new Option("Elige una opción…", ""), ...PROBES.map(([text, value]) => new Option(text, value)), ...existing.filter(c => c.type === "CLASH")
-    .map(c => new Option(`${c.name} (valor interno ${c.tolerance})`, c.id)));
-  if ([...$("ref").options].some(o => o.value === previous)) $("ref").value = previous;
   render();
 }
 
-async function create(list, all) {
-  const problem = missing(all);
+async function create(list) {
+  const problem = missing();
   if (problem) return say(problem, true);
   if (!list.length) return say("No hay parejas marcadas.", true);
   busy = true; buttons();
@@ -186,19 +181,16 @@ async function create(list, all) {
   try {
     const names = new Set(list.map(p => p.name));
     await loadSets();                      // evita duplicar lo creado por otra persona o en otro intento
-    const choice = $("ref").value;
-    const tolerance = choice.startsWith("probe:") ? Number(choice.slice(6)) : existing.find(c => c.id === choice)?.tolerance;
-    if (typeof tolerance !== "number") throw new Error("El conjunto de referencia ya no existe");
     for (const p of pairs.filter(p => names.has(p.name) && !p.box.disabled)) {
       say(`Creando ${p.name}…`);
       if (!p.a.versionId || !p.b.versionId) throw new Error(`Trimble no indicó la versión de los modelos de ${p.name}`);
-      await api("/clashsets", { name: p.name, type: "CLASH", tolerance, ignoreSameDiscipline: false, models: [p.a.versionId, p.b.versionId] });
+      await api("/clashsets", { name: p.name, type: "CLASH", tolerance: tolerance(), ignoreSameDiscipline: false, models: [p.a.versionId, p.b.versionId] });
       p.state.textContent = "Creado"; p.state.className = "ok"; p.box.checked = false; p.box.disabled = true; made++;
     }
     await loadSets();                      // confirma en Trimble, no solo por la respuesta
     const saved = existing.filter(c => names.has(c.name));
     if (saved.length < names.size) throw new Error(`Trimble respondió sin error, pero solo aparecen ${saved.length} de ${names.size} conjuntos`);
-    say(`Conjuntos creados: ${made}. Trimble guardó «${saved[0].name}» con tolerancia ${saved[0].tolerance}. Compruébala en la pestaña de choques; si es 2 mm, elige ese conjunto como tolerancia para crear los demás.`);
+    say(`Conjuntos creados: ${made}. Recarga la página para verlos en la pestaña de choques.`);
   } catch (e) {
     say(`Se detuvo después de crear ${made}. ${e.message}. Pulsa «Actualizar conjuntos» antes de reintentar.`, true);
   }
@@ -216,7 +208,7 @@ async function useToken(value) {
   if (ready) return;
   await findRegion(); await loadSets();
   ready = true;
-  say("Listo. Elige la tolerancia y crea primero uno solo.");
+  say("Listo. Revisa las parejas y la tolerancia, y pulsa «Crear los marcados».");
 }
 
 const readModels = async () => setModels(ws ? await ws.viewer.getModels("loaded")
@@ -229,8 +221,8 @@ $("refresh").onclick = () => guarded(async () => {
   await requestAccess();
   if (ready) { await loadSets(); say("Conjuntos actualizados."); }
 });
-$("one").onclick = () => create(pairs.filter(p => p.box.checked).slice(0, 1), false);
-$("all").onclick = () => create(pairs.filter(p => p.box.checked), true);
+$("one").onclick = () => create(pairs.filter(p => p.box.checked).slice(0, 1));
+$("all").onclick = () => create(pairs.filter(p => p.box.checked));
 $("copy").onclick = () => guarded(async () => { await navigator.clipboard.writeText(pairs.map(p => p.name).join("\n")); say("Lista copiada."); });
 
 guarded(async () => {
