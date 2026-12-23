@@ -16,7 +16,6 @@ button{font:inherit;padding:7px 12px;margin:8px 6px 0 0;border:1px solid #0063a3
 button.sec{background:#fff;color:#0063a3}button:disabled{opacity:.45;cursor:default}
 :focus-visible{outline:3px solid #fbad26;outline-offset:1px}
 #status{position:sticky;top:0;z-index:1;margin:0 0 8px;padding:8px;background:#e8f1f8;border-left:4px solid #0063a3;overflow-wrap:anywhere}#status.bad{background:#fbeaea;border-color:#ab1f26}
-summary{cursor:pointer;font-weight:600;padding:6px 0}details ul{margin:0 0 8px;padding-left:20px}
 .bad{color:#ab1f26;font-weight:600}.ok{color:#006638}[hidden]{display:none!important}
 </style>
 </head>
@@ -55,35 +54,12 @@ summary{cursor:pointer;font-weight:600;padding:6px 0}details ul{margin:0 0 8px;p
     <ul id="old"></ul>
     <button id="yes">Sí, continuar</button><button id="no" class="sec">Cancelar</button>
   </div>
-  <h2>Conjuntos del proyecto por edificio</h2>
-  <div id="groups"></div>
 </section>
 
 <script src="https://cdn.jsdelivr.net/npm/trimble-connect-workspace-api@0.3.40/dist/iife/trimbleconnect.workspace.api.js" integrity="sha384-lFiNt/56q6HnUNbuy0WHO3NP6BkQjY4EH8+5eELYVfnhkB42snRTmSa3UOAlX9gg" crossorigin="anonymous"></script>
+<script src="comun.js?v=1"></script>
 <script>
 "use strict";
-// Excepciones a la nomenclatura. Ampliar aquí si aparecen otras.
-const DISCIPLINE = { E: "EST" };          // NNNN-E-… (código de una letra)
-const BUILDING = { COM: "COMUNAL" };      // abreviaturas del edificio
-
-const norm = s => s.normalize("NFC").toUpperCase().replace(/\s+/g, " ").trim();
-const building = s => {
-  const m = norm(s).match(/^(.*?)[ .]*0*(\d+)$/);
-  return m ? `${BUILDING[m[1]] || m[1]} ${m[2]}`.trim() : norm(s);
-};
-
-function parse(file) {
-  const base = norm(file).replace(/\.IFC$/, "");
-  const std = base.match(/^[^_]+_([A-Z]{3})_([^_]+)(?:_(.+))?$/);
-  if (std) return { code: std[1], building: building(std[2]), system: std[3] || "" };
-  const alt = base.match(/^\d+-([A-Z])-(.+)$/);
-  const token = alt && alt[2].split("-").find(t => {
-    const m = t.match(/^([A-Z]+) ?\d+$/);
-    return m && (BUILDING[m[1]] || Object.values(BUILDING).includes(m[1]));
-  });
-  return { code: (alt && DISCIPLINE[alt[1]]) || "", building: token ? building(token) : "", system: "" };
-}
-
 function makePairs(models, excluded) {
   const use = models.filter(m => m.code && m.building && !excluded.includes(m.code))
     .sort((a, b) => a.code.localeCompare(b.code) || a.system.localeCompare(b.system));
@@ -98,13 +74,6 @@ function makePairs(models, excluded) {
   pairs.forEach(p => { p.duplicate = pairs.filter(q => q.name === p.name).length > 1; });
   return pairs;
 }
-
-// La API publica «status» sin explicar sus valores. Se toman como terminados el 100 de su ejemplo y los de conjuntos con choques;
-// como fallidos, los que siguen sin terminar 30 minutos después de creados.
-const POLL = 5000, MAX_WAIT = 10 * 60000, STALE = 30 * 60000;
-const finished = c => String(c.status) === "100" || c.count > 0 || existing.some(x => x.count > 0 && String(x.status) === String(c.status));
-const failed = c => !finished(c) && Date.now() - Date.parse(c.createdOn) > STALE;
-const sleep = ms => new Promise(done => setTimeout(done, ms));
 
 // La API no recalcula un conjunto con otra versión del modelo: se crea «… - v1», «… - v2» y se conserva el anterior.
 function applyRevision(pair, sets) {
@@ -121,20 +90,11 @@ function applyRevision(pair, sets) {
   pair.older = finished(last) ? older.filter(c => revision(c) < revision(last)) : [];   // no ofrecer borrar lo anterior sin un reemplazo terminado
   const { a, b } = pair;
   pair.last = last;
-  pair.outdated = [a, b].every(m => last.files?.includes(m.id)) && ![a, b].every(m => last.models?.includes(m.versionId));
+  pair.outdated = !!last.models && ![a, b].every(m => last.models?.includes(m.versionId));
   if (pair.outdated) pair.name += ` - v${revision(last) + 1}`;
 }
 
-function setBuilding(name) {
-  const ours = norm(name).match(/^\S+ VS \S+ - ([^-]+?)(?: - .*)?$/);
-  if (ours) return building(ours[1]);
-  const tokens = norm(name).match(/\b(?!V\d)[A-Z]+ ?\d+\b/g);   // p. ej. «… T01 v1»
-  return tokens ? building(tokens.at(-1)) : "Sin edificio en el nombre";
-}
-
-const $ = id => document.getElementById(id);
-const say = (text, bad) => { $("status").textContent = text; $("status").className = bad ? "bad" : ""; };
-let ws, project, token, apiBase, topicBase, models = [], pairs = [], existing = [], busy = false, ready = false;
+let models = [], pairs = [], busy = false;
 
 function render() {
   const excluded = norm($("exclude").value).split(",").map(s => s.trim()).filter(Boolean);
@@ -142,7 +102,7 @@ function render() {
   pairs.forEach(p => applyRevision(p, existing));
   $("count").textContent = `Parejas (${pairs.length})`;
   $("pairs").replaceChildren(...pairs.map(p => {
-    const done = p.last && !p.outdated;
+    const done = p.last && (!p.outdated || failed(p.last));
     const long = p.name.length > 255;
     const tr = document.createElement("tr");
     const box = document.createElement("input");
@@ -162,27 +122,10 @@ function render() {
   $("retry").hidden = !broken.length;
   $("retry").textContent = `Repetir los fallidos (${broken.length})`;
   $("outdated").hidden = !pairs.some(p => p.outdated);
-  renderGroups();
   buttons();
 }
 
-const failedPairs = () => pairs.filter(p => p.last && !p.outdated && !p.duplicate && failed(p.last));
-
-function renderGroups() {
-  const open = new Set([...$("groups").querySelectorAll("details[open]")].map(d => d.dataset.building));
-  const groups = Map.groupBy(existing, c => setBuilding(c.name));
-  const compare = (a, b) => a.localeCompare(b, "es", { numeric: true });
-  $("groups").replaceChildren(...[...groups].sort((a, b) => compare(a[0], b[0])).map(([name, sets]) => {
-    const details = document.createElement("details"), summary = document.createElement("summary"), list = document.createElement("ul");
-    details.dataset.building = name; details.open = open.has(name);
-    summary.textContent = `${name}: ${sets.length} conjuntos, ${sets.reduce((n, c) => n + (c.count || 0), 0)} choques`;
-    list.append(...sets.sort((a, b) => compare(a.name, b.name)).map(c => {
-      const li = document.createElement("li"); li.textContent = `${c.name}: ${c.count ?? "sin dato de"} choques`; return li;
-    }));
-    details.append(summary, list);
-    return details;
-  }));
-}
+const failedPairs = () => pairs.filter(p => p.last && !p.duplicate && failed(p.last));
 
 function renderModels() {
   $("models").replaceChildren(...models.map(m => {
@@ -219,40 +162,6 @@ const tolerance = () => $("tol").valueAsNumber;
 function missing() {
   if (!ready) return "Trimble Connect todavía no ha dado el acceso. Pulsa «Actualizar conjuntos» y acepta el aviso de autorización.";
   if (!(tolerance() >= 0)) return "Escribe la tolerancia en milímetros.";
-}
-
-async function request(url, body, method = body ? "POST" : "GET") {
-  const r = await fetch(url, {
-    method,
-    headers: { Authorization: "Bearer " + token, ...(body && { "Content-Type": "application/json" }) },
-    body: body && JSON.stringify(body)
-  });
-  if (r.status === 401) throw new Error("Trimble no aceptó la sesión. Pulsa «Actualizar conjuntos» para pedir el acceso otra vez");
-  if (!r.ok) throw new Error(`Trimble respondió ${r.status}: ${(await r.text()).slice(0, 200)}`);
-  return r;
-}
-
-async function api(path, body, method) {
-  const r = await request(apiBase + path, body, method);
-  return r.status === 204 ? null : r.json();
-}
-
-async function findRegion() {
-  apiBase = "https://app.connect.trimble.com/tc/api/2.0";
-  const region = (await api("/regions")).find(r => r.location === project.location);
-  if (!region) throw new Error(`No se reconoce la región del proyecto (${project.location})`);
-  const origin = key => {
-    const url = new URL(region[key]);
-    if (url.protocol !== "https:" || !url.hostname.endsWith(".connect.trimble.com")) throw new Error("Servidor de región inesperado");
-    return url.origin;
-  };
-  apiBase = origin("tc-api") + "/tc/api/2.0";
-  topicBase = `${origin("topic-api")}/bcf/2.1/projects/${encodeURIComponent(project.id)}/topics`;
-}
-
-async function loadSets() {
-  existing = await api("/clashsets?projectId=" + encodeURIComponent(project.id));
-  render();
 }
 
 // Un análisis a la vez: espera a que Trimble termine antes de pedir el siguiente.
@@ -315,7 +224,7 @@ async function retryFailed() {
     for (const p of failedPairs().filter(p => approved.has(p.last.id))) {
       say(`Quitando el intento fallido de ${p.name}…`);
       await api("/clashsets/" + encodeURIComponent(p.last.id), undefined, "DELETE");
-      names.add(p.name);
+      names.add(p.title);
     }
     await loadSets();
   } catch (e) {
@@ -323,7 +232,7 @@ async function retryFailed() {
     return say(`Se detuvo al repetir. ${e.message}. Los que se alcanzaron a quitar aparecen como «Pendiente» al pulsar «Actualizar conjuntos».`, true);
   }
   busy = false;
-  await create(pairs.filter(p => names.has(p.name)));
+  await create(pairs.filter(p => names.has(p.title)));
 }
 
 async function removeOld() {
@@ -414,26 +323,12 @@ async function saveTopics() {
   busy = false; buttons();
 }
 
-async function guarded(fn) { try { await fn(); } catch (e) { say(e.message, true); } }
-
-// Trimble responde «pending» o «denied» por la misma vía que el token (JWT), también en el evento.
-async function useToken(value) {
-  if (value === "pending") return say("Autoriza el acceso cuando Trimble Connect lo pida.");
-  if (value === "denied") throw new Error("Acceso denegado. Restablécelo en la configuración de la extensión.");
-  if (!/^[^.\s]+\.[^.\s]+\.[^.\s]+$/.test(value)) throw new Error("Trimble Connect no entregó un acceso válido.");
-  token = value;
-  if (ready) return;
-  await findRegion(); await loadSets();
-  ready = true;
-  say("Listo. Revisa las parejas y la tolerancia, y pulsa «Crear los marcados».");
-}
-
+const onReady = () => say("Listo. Revisa las parejas y la tolerancia, y pulsa «Crear los marcados».");
 const readModels = async () => setModels(ws ? await ws.viewer.getModels("loaded")
   : $("names").value.split("\n").filter(s => s.trim()).map(name => ({ name: name.trim() })));
 
 $("load").onclick = () => guarded(readModels);
 $("exclude").onchange = render;
-const requestAccess = async () => useToken(await ws.extension.requestPermission("accesstoken"));
 $("refresh").onclick = () => guarded(async () => {
   await requestAccess();
   if (ready) { await readModels(); await loadSets(); say("Conjuntos actualizados."); }
@@ -453,11 +348,8 @@ guarded(async () => {
     $("paste").hidden = false;
     return say("Vista previa sin conexión: pega los nombres y pulsa «Leer modelos».");
   }
-  ws = await TrimbleConnectWorkspace.connect(window.parent, (event, arg) => {
-    if (event === "extension.accessToken") guarded(() => useToken(arg.data));
-  }, 30000);
+  await connect();
   $("create").hidden = false;
-  project = await ws.project.getProject();
   await readModels();
   await requestAccess();
 });

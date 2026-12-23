@@ -1,0 +1,98 @@
+"use strict";
+// Código compartido por index.html (crear) y edificios.html (consultar).
+// Excepciones a la nomenclatura. Ampliar aquí si aparecen otras.
+const DISCIPLINE = { E: "EST" };          // NNNN-E-… (código de una letra)
+const BUILDING = { COM: "COMUNAL", T: "TORRE" };     // abreviaturas del edificio
+
+const norm = s => s.normalize("NFC").toUpperCase().replace(/\s+/g, " ").trim();
+const building = s => {
+  const m = norm(s).match(/^(.*?)[ .]*0*(\d+)$/);
+  return m ? `${BUILDING[m[1]] || m[1]} ${m[2]}`.trim() : norm(s);
+};
+
+function parse(file) {
+  const base = norm(file).replace(/\.IFC$/, "");
+  const std = base.match(/^[^_]+_([A-Z]{3})_([^_]+)(?:_(.+))?$/);
+  if (std) return { code: std[1], building: building(std[2]), system: std[3] || "" };
+  const alt = base.match(/^\d+-([A-Z])-(.+)$/);
+  const token = alt && alt[2].split("-").find(t => {
+    const m = t.match(/^([A-Z]+) ?\d+$/);
+    return m && (BUILDING[m[1]] || Object.values(BUILDING).includes(m[1]));
+  });
+  return { code: (alt && DISCIPLINE[alt[1]]) || "", building: token ? building(token) : "", system: "" };
+}
+
+// La API publica «status» sin explicar sus valores. Se toman como terminados el 100 de su ejemplo y los de conjuntos con choques;
+// como fallidos, los que siguen sin terminar 30 minutos después de creados.
+const POLL = 5000, MAX_WAIT = 10 * 60000, STALE = 30 * 60000;
+const finished = c => String(c.status) === "100" || c.count > 0 || existing.some(x => x.count > 0 && String(x.status) === String(c.status));
+const failed = c => !finished(c) && Date.now() - Date.parse(c.createdOn) > STALE;
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+
+function setBuilding(name) {
+  const ours = norm(name).match(/^\S+ VS \S+ - ([^-]+?)(?: - .*)?$/);
+  if (ours) return building(ours[1]);
+  const tokens = norm(name).match(/\b(?!V\d)[A-Z]+ ?\d+\b/g);   // p. ej. «… T01 v1»
+  return tokens ? building(tokens.at(-1)) : "Sin edificio en el nombre";
+}
+
+const $ = id => document.getElementById(id);
+const say = (text, bad) => { $("status").textContent = text; $("status").className = bad ? "bad" : ""; };
+let ws, project, token, apiBase, topicBase, existing = [], ready = false;
+
+async function request(url, body, method = body ? "POST" : "GET") {
+  const r = await fetch(url, {
+    method,
+    headers: { Authorization: "Bearer " + token, ...(body && { "Content-Type": "application/json" }) },
+    body: body && JSON.stringify(body)
+  });
+  if (r.status === 401) throw new Error("Trimble no aceptó la sesión. Pulsa «Actualizar conjuntos» para pedir el acceso otra vez");
+  if (!r.ok) throw new Error(`Trimble respondió ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  return r;
+}
+
+async function api(path, body, method) {
+  const r = await request(apiBase + path, body, method);
+  return r.status === 204 ? null : r.json();
+}
+
+async function findRegion() {
+  apiBase = "https://app.connect.trimble.com/tc/api/2.0";
+  const region = (await api("/regions")).find(r => r.location === project.location);
+  if (!region) throw new Error(`No se reconoce la región del proyecto (${project.location})`);
+  const origin = key => {
+    const url = new URL(region[key]);
+    if (url.protocol !== "https:" || !url.hostname.endsWith(".connect.trimble.com")) throw new Error("Servidor de región inesperado");
+    return url.origin;
+  };
+  apiBase = origin("tc-api") + "/tc/api/2.0";
+  topicBase = `${origin("topic-api")}/bcf/2.1/projects/${encodeURIComponent(project.id)}/topics`;
+}
+
+async function loadSets() {
+  existing = await api("/clashsets?projectId=" + encodeURIComponent(project.id));
+  render();
+}
+
+async function guarded(fn) { try { await fn(); } catch (e) { say(e.message, true); } }
+
+// Trimble responde «pending» o «denied» por la misma vía que el token (JWT), también en el evento.
+async function useToken(value) {
+  if (value === "pending") return say("Autoriza el acceso cuando Trimble Connect lo pida.");
+  if (value === "denied") throw new Error("Acceso denegado. Restablécelo en la configuración de la extensión.");
+  if (!/^[^.\s]+\.[^.\s]+\.[^.\s]+$/.test(value)) throw new Error("Trimble Connect no entregó un acceso válido.");
+  token = value;
+  if (ready) return;
+  await findRegion(); await loadSets();
+  ready = true;
+  onReady();                               // cada página define render() y onReady()
+}
+
+const requestAccess = async () => useToken(await ws.extension.requestPermission("accesstoken"));
+
+async function connect() {
+  ws = await TrimbleConnectWorkspace.connect(window.parent, (event, arg) => {
+    if (event === "extension.accessToken") guarded(() => useToken(arg.data));
+  }, 30000);
+  project = await ws.project.getProject();
+}
