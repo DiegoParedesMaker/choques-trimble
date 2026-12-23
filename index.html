@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Conjuntos de choques</title>
+<style>
+body{font:14px/1.4 "Open Sans",system-ui,sans-serif;color:#252a2e;background:#fff;margin:0;padding:12px;max-width:900px}
+h1{font-size:18px;margin:0 0 8px}h2{font-size:15px;margin:18px 0 6px}
+label{display:block;margin:8px 0 2px;font-weight:600}
+input[type=text],select,textarea{font:inherit;width:100%;box-sizing:border-box;padding:5px;border:1px solid #6a6e79;border-radius:3px}
+textarea{min-height:130px}.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:4px;border-bottom:1px solid #e0e1e9}
+td input[type=text]{min-width:75px}
+button{font:inherit;padding:7px 12px;margin:8px 6px 0 0;border:1px solid #0063a3;border-radius:3px;background:#0063a3;color:#fff;cursor:pointer}
+button.sec{background:#fff;color:#0063a3}button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:3px solid #fbad26;outline-offset:1px}
+.bad{color:#ab1f26;font-weight:600}.ok{color:#006638}[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>Conjuntos de choques</h1>
+<p id="status" role="status">Conectando…</p>
+
+<section id="paste" hidden>
+  <label for="names">Nombres de los modelos, uno por línea</label>
+  <textarea id="names"></textarea>
+</section>
+<button id="load" class="sec">Leer modelos</button>
+
+<label for="exclude">Disciplinas que no se comparan (separadas por coma)</label>
+<input type="text" id="exclude" value="ARQ">
+
+<h2>Modelos</h2>
+<div class="scroll"><table><thead><tr><th>Archivo</th><th>Código</th><th>Edificio</th><th>Sistema</th></tr></thead><tbody id="models"></tbody></table></div>
+
+<h2 id="count">Parejas</h2>
+<div class="scroll"><table><thead><tr><th>Crear</th><th>Conjunto</th><th>Estado</th></tr></thead><tbody id="pairs"></tbody></table></div>
+<button id="copy" class="sec">Copiar lista de nombres</button>
+
+<section id="create" hidden>
+  <label for="ref">Tolerancia: haz una prueba o copia la de un conjunto que ya esté bien</label>
+  <select id="ref"></select>
+  <button id="refresh" class="sec">Actualizar conjuntos</button>
+  <button id="one" disabled>Crear solo el primero</button>
+  <button id="all" disabled>Crear los marcados</button>
+</section>
+
+<script src="https://cdn.jsdelivr.net/npm/trimble-connect-workspace-api@0.3.40/dist/iife/trimbleconnect.workspace.api.js" integrity="sha384-lFiNt/56q6HnUNbuy0WHO3NP6BkQjY4EH8+5eELYVfnhkB42snRTmSa3UOAlX9gg" crossorigin="anonymous"></script>
+<script>
+"use strict";
+// Excepciones a la nomenclatura. Ampliar aquí si aparecen otras.
+const DISCIPLINE = { E: "EST" };          // NNNN-E-… (código de una letra)
+const BUILDING = { COM: "COMUNAL" };      // abreviaturas del edificio
+
+// La API no documenta la unidad de la tolerancia: se prueba con un solo conjunto y se comprueba en Trimble Connect.
+const PROBES = [["Prueba A: 2 mm si Trimble usa metros (0.002)", "probe:0.002"], ["Prueba B: 2 mm si Trimble usa milímetros (2)", "probe:2"]];
+
+const norm = s => s.normalize("NFC").toUpperCase().replace(/\s+/g, " ").trim();
+const building = s => {
+  const m = norm(s).match(/^(.*?)[ .]*0*(\d+)$/);
+  return m ? `${BUILDING[m[1]] || m[1]} ${m[2]}`.trim() : norm(s);
+};
+
+function parse(file) {
+  const base = norm(file).replace(/\.IFC$/, "");
+  const std = base.match(/^[^_]+_([A-Z]{3})_([^_]+)(?:_(.+))?$/);
+  if (std) return { code: std[1], building: building(std[2]), system: std[3] || "" };
+  const alt = base.match(/^\d+-([A-Z])-(.+)$/);
+  const token = alt && alt[2].split("-").find(t => {
+    const m = t.match(/^([A-Z]+) ?\d+$/);
+    return m && (BUILDING[m[1]] || Object.values(BUILDING).includes(m[1]));
+  });
+  return { code: (alt && DISCIPLINE[alt[1]]) || "", building: token ? building(token) : "", system: "" };
+}
+
+function makePairs(models, excluded) {
+  const use = models.filter(m => m.code && m.building && !excluded.includes(m.code))
+    .sort((a, b) => a.code.localeCompare(b.code) || a.system.localeCompare(b.system));
+  // El sistema solo se escribe cuando el código se repite dentro del edificio.
+  const repeated = m => use.filter(x => x.code === m.code && x.building === m.building).length > 1;
+  const pairs = [];
+  use.forEach((a, i) => use.slice(i + 1).forEach(b => {
+    if (a.building !== b.building) return;
+    const systems = [a, b].filter(m => repeated(m) && m.system).map(m => m.system).join(" vs ");
+    pairs.push({ name: `${a.code} vs ${b.code} - ${a.building}${systems ? " - " + systems : ""}`, a, b });
+  }));
+  pairs.forEach(p => { p.duplicate = pairs.filter(q => q.name === p.name).length > 1; });
+  return pairs;
+}
+
+const $ = id => document.getElementById(id);
+const say = (text, bad) => { $("status").textContent = text; $("status").className = bad ? "bad" : ""; };
+let ws, project, token, apiBase, models = [], pairs = [], existing = [], busy = false;
+
+function render() {
+  const excluded = norm($("exclude").value).split(",").map(s => s.trim()).filter(Boolean);
+  pairs = makePairs(models, excluded);
+  $("count").textContent = `Parejas (${pairs.length})`;
+  $("pairs").replaceChildren(...pairs.map(p => {
+    const done = existing.some(c => norm(c.name) === norm(p.name));
+    const long = p.name.length > 255;
+    const tr = document.createElement("tr");
+    const box = document.createElement("input");
+    box.type = "checkbox"; box.setAttribute("aria-label", p.name);
+    box.disabled = done || p.duplicate || long; box.checked = !box.disabled;
+    p.box = box; p.state = document.createElement("span");
+    p.state.textContent = p.duplicate ? "Nombre repetido: completa el sistema" : long ? "Nombre de más de 255 caracteres" : done ? "Ya existe" : "Pendiente";
+    p.state.className = p.duplicate || long ? "bad" : "";
+    [box, p.name, p.state].forEach(x => { const td = document.createElement("td"); td.append(x); tr.append(td); });
+    return tr;
+  }));
+  buttons();
+}
+
+function renderModels() {
+  $("models").replaceChildren(...models.map(m => {
+    const tr = document.createElement("tr"), name = document.createElement("td");
+    const mark = () => {
+      const bad = !m.code || !m.building;
+      name.className = bad ? "bad" : "";
+      name.textContent = m.name + (bad ? " (sin identificar: complétalo o quedará fuera)" : "");
+    };
+    mark(); tr.append(name);
+    for (const [key, label] of [["code", "Código"], ["building", "Edificio"], ["system", "Sistema"]]) {
+      const td = document.createElement("td"), input = document.createElement("input");
+      input.type = "text"; input.value = m[key]; input.setAttribute("aria-label", `${label} de ${m.name}`);
+      input.onchange = () => { input.value = m[key] = norm(input.value); mark(); render(); };
+      td.append(input); tr.append(td);
+    }
+    return tr;
+  }));
+}
+
+function setModels(list) {
+  models = list.filter(m => /\.ifc$/i.test(m.name.trim())).map(m => ({ ...m, ...parse(m.name) }));
+  renderModels(); render();
+}
+
+function buttons() {
+  const ready = !busy && token && $("ref").value !== "";
+  $("one").disabled = !ready;
+  $("all").disabled = !ready || $("ref").value.startsWith("probe:");
+  $("load").disabled = $("refresh").disabled = busy;
+}
+
+async function api(path, body) {
+  const r = await fetch(apiBase + path, {
+    method: body ? "POST" : "GET",
+    headers: { Authorization: "Bearer " + token, ...(body && { "Content-Type": "application/json" }) },
+    body: body && JSON.stringify(body)
+  });
+  if (!r.ok) throw new Error(`Trimble respondió ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  return r.json();
+}
+
+async function findRegion() {
+  apiBase = "https://app.connect.trimble.com/tc/api/2.0";
+  const region = (await api("/regions")).find(r => r.location === project.location);
+  if (!region) throw new Error(`No se reconoce la región del proyecto (${project.location})`);
+  const url = new URL(region["tc-api"]);
+  if (url.protocol !== "https:" || !url.hostname.endsWith(".connect.trimble.com")) throw new Error("Servidor de región inesperado");
+  apiBase = url.origin + "/tc/api/2.0";
+}
+
+async function loadSets() {
+  existing = await api("/clashsets?projectId=" + encodeURIComponent(project.id));
+  const previous = $("ref").value;
+  $("ref").replaceChildren(new Option("Elige una opción…", ""), ...PROBES.map(([text, value]) => new Option(text, value)), ...existing.filter(c => c.type === "CLASH")
+    .map(c => new Option(`${c.name} (valor interno ${c.tolerance})`, c.id)));
+  if ([...$("ref").options].some(o => o.value === previous)) $("ref").value = previous;
+  render();
+}
+
+async function create(list) {
+  if (!list.length) return say("No hay parejas marcadas.", true);
+  busy = true; buttons();
+  let made = 0;
+  try {
+    const names = new Set(list.map(p => p.name));
+    await loadSets();                      // evita duplicar lo creado por otra persona o en otro intento
+    const choice = $("ref").value;
+    const tolerance = choice.startsWith("probe:") ? Number(choice.slice(6)) : existing.find(c => c.id === choice)?.tolerance;
+    if (typeof tolerance !== "number") throw new Error("El conjunto de referencia ya no existe");
+    for (const p of pairs.filter(p => names.has(p.name) && !p.box.disabled)) {
+      say(`Creando ${p.name}…`);
+      await api("/clashsets", { name: p.name, type: "CLASH", tolerance, ignoreSameDiscipline: false, models: [p.a.versionId, p.b.versionId] });
+      p.state.textContent = "Creado"; p.state.className = "ok"; p.box.checked = false; p.box.disabled = true; made++;
+    }
+    say(`Conjuntos creados: ${made}. Comprueba la tolerancia en la pestaña de choques. Si es 2 mm, pulsa «Actualizar conjuntos» y elige ese conjunto para crear los demás.`);
+  } catch (e) {
+    say(`Se detuvo después de crear ${made}. ${e.message}. Pulsa «Actualizar conjuntos» antes de reintentar.`, true);
+  }
+  busy = false; buttons();
+}
+
+async function guarded(fn) { try { await fn(); } catch (e) { say(e.message, true); } }
+
+async function useToken(value) {
+  const first = !token;
+  token = value;
+  if (!first) return;
+  await findRegion(); await loadSets();
+  say("Listo. Elige la tolerancia y crea primero uno solo.");
+}
+
+const readModels = async () => setModels(ws ? await ws.viewer.getModels("loaded")
+  : $("names").value.split("\n").filter(s => s.trim()).map(name => ({ name: name.trim() })));
+
+$("load").onclick = () => guarded(readModels);
+$("exclude").onchange = render;
+$("ref").onchange = buttons;
+$("refresh").onclick = () => guarded(async () => { await loadSets(); say("Conjuntos actualizados."); });
+$("one").onclick = () => create(pairs.filter(p => p.box.checked).slice(0, 1));
+$("all").onclick = () => create(pairs.filter(p => p.box.checked));
+$("copy").onclick = () => guarded(async () => { await navigator.clipboard.writeText(pairs.map(p => p.name).join("\n")); say("Lista copiada."); });
+
+guarded(async () => {
+  if (window.parent === window) {
+    $("paste").hidden = false;
+    return say("Vista previa sin conexión: pega los nombres y pulsa «Leer modelos».");
+  }
+  ws = await TrimbleConnectWorkspace.connect(window.parent, (event, arg) => {
+    if (event === "extension.accessToken") guarded(() => useToken(arg.data));
+  }, 30000);
+  $("create").hidden = false;
+  project = await ws.project.getProject();
+  await readModels();
+  say("Autoriza el acceso cuando Trimble Connect lo pida.");
+  const answer = await ws.extension.requestPermission("accesstoken");
+  if (answer === "denied") throw new Error("Acceso denegado: no se pueden crear conjuntos.");
+  if (answer !== "pending") await useToken(answer);
+});
+</script>
+</body>
+</html>

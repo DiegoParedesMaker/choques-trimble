@@ -1,0 +1,7 @@
+{
+  "title": "Conjuntos de choques",
+  "description": "Crea conjuntos de choques por parejas de modelos IFC del mismo edificio.",
+  "url": "https://diegoparedesmaker.github.io/choques-trimble/index.html",
+  "icon": "https://diegoparedesmaker.github.io/choques-trimble/icon.svg",
+  "extensionType": ["3dviewer"]
+}
