@@ -164,7 +164,9 @@ function missing() {
   if (!(tolerance() >= 0)) return "Escribe la tolerancia en milímetros.";
 }
 
-// Un análisis a la vez: espera a que Trimble termine antes de pedir el siguiente.
+// Con más de tres análisis simultáneos, Trimble falla con más frecuencia.
+const MAX_PARALLEL = 3;
+
 async function waitFor(set) {
   const broken = new Set(existing.filter(failed).map(c => String(c.status)));
   const first = String(set.status), limit = Date.now() + MAX_WAIT;
@@ -187,15 +189,29 @@ async function create(list) {
     const names = new Set(list.map(p => p.name));
     await loadSets();                      // evita duplicar lo creado por otra persona o en otro intento
     const queue = pairs.filter(p => names.has(p.name) && !p.box.disabled), slow = [];
-    for (const [i, p] of queue.entries()) {
-      say(`Creando ${i + 1} de ${queue.length}: ${p.name}. Trimble lo está analizando. No cierres este panel.`);
-      if (!p.a.versionId || !p.b.versionId) throw new Error(`Trimble no indicó la versión de los modelos de ${p.name}`);
-      const set = await api("/clashsets", { name: p.name, type: "CLASH", tolerance: tolerance(), ignoreSameDiscipline: false, models: [p.a.versionId, p.b.versionId] });
-      made++; p.box.checked = false; p.box.disabled = true;
-      const ok = await waitFor(set);
-      if (!ok) slow.push(p.name);
-      p.state.textContent = ok ? "Terminado" : "Sin terminar"; p.state.className = ok ? "ok" : "bad";
-    }
+    // Cuenta también los que Trimble ya esté analizando.
+    const running = existing.filter(c => !finished(c) && !failed(c)).length, total = queue.length;
+    let next = 0, done = 0, stop = false;
+    const progress = () => say(`Creando conjuntos: ${done} de ${total} terminados, ${next - done} en análisis. No cierres este panel.`);
+    const worker = async () => {
+      while (!stop && next < total) {
+        const p = queue[next++];
+        try {
+          progress();
+          if (!p.a.versionId || !p.b.versionId) throw new Error(`Trimble no indicó la versión de los modelos de ${p.name}`);
+          const set = await api("/clashsets", { name: p.name, type: "CLASH", tolerance: tolerance(), ignoreSameDiscipline: false, models: [p.a.versionId, p.b.versionId] });
+          made++; p.box.checked = false; p.box.disabled = true; p.state.textContent = "En análisis…";
+          const ok = await waitFor(set);
+          if (!ok) slow.push(p.name);
+          p.state.textContent = ok ? "Terminado" : "Sin terminar"; p.state.className = ok ? "ok" : "bad";
+          done++; progress();
+        } catch (e) { stop = true; throw e; }
+      }
+    };
+    // Si uno falla, los demás terminan lo suyo y no empiezan otro.
+    const results = await Promise.allSettled(Array.from({ length: Math.max(1, MAX_PARALLEL - running) }, worker));
+    const error = results.find(r => r.status === "rejected");
+    if (error) throw error.reason;
     await loadSets();                      // confirma en Trimble, no solo por la respuesta
     const saved = existing.filter(c => names.has(c.name));
     if (saved.length < names.size) throw new Error(`Trimble respondió sin error, pero solo aparecen ${saved.length} de ${names.size} conjuntos`);
@@ -338,7 +354,7 @@ $("all").onclick = () => create(pairs.filter(p => p.box.checked));
 $("outdated").onclick = () => pairs.forEach(p => { if (p.outdated && !p.box.disabled) p.box.checked = true; });
 $("topics").onclick = prepareTopics;
 $("clean").onclick = () => ask("Se borrarán de Trimble Connect estos conjuntos, con sus choques. No se puede deshacer.", pairs.flatMap(p => p.older || []), removeOld);
-$("retry").onclick = () => ask("Se borrarán estos conjuntos fallidos y se crearán de nuevo, uno por uno.", failedPairs().map(p => p.last), retryFailed);
+$("retry").onclick = () => ask("Se borrarán estos conjuntos fallidos y se crearán de nuevo, hasta tres a la vez.", failedPairs().map(p => p.last), retryFailed);
 $("yes").onclick = () => afterConfirm();
 $("no").onclick = () => { $("confirm").hidden = true; $("refresh").focus(); };
 $("copy").onclick = () => guarded(async () => { await navigator.clipboard.writeText(pairs.map(p => p.name).join("\n")); say("Lista copiada."); });
