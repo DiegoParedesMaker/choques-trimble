@@ -15,7 +15,7 @@ td input[type=text]{min-width:75px}
 button{font:inherit;padding:7px 12px;margin:8px 6px 0 0;border:1px solid #0063a3;border-radius:3px;background:#0063a3;color:#fff;cursor:pointer}
 button.sec{background:#fff;color:#0063a3}button:disabled{opacity:.45;cursor:default}
 :focus-visible{outline:3px solid #fbad26;outline-offset:1px}
-#status{position:sticky;top:0;z-index:1;margin:0 0 8px;padding:8px;background:#e8f1f8;border-left:4px solid #0063a3;overflow-wrap:anywhere}#status.bad{background:#fbeaea;border-color:#ab1f26}
+#old label{font-weight:400;margin:0}#status{position:sticky;top:0;z-index:1;margin:0 0 8px;padding:8px;background:#e8f1f8;border-left:4px solid #0063a3;overflow-wrap:anywhere}#status.bad{background:#fbeaea;border-color:#ab1f26}
 .bad{color:#ab1f26;font-weight:600}.ok{color:#006638}[hidden]{display:none!important}
 </style>
 </head>
@@ -102,14 +102,14 @@ function render() {
   pairs.forEach(p => applyRevision(p, existing));
   $("count").textContent = `Parejas (${pairs.length})`;
   $("pairs").replaceChildren(...pairs.map(p => {
-    const done = p.last && (!p.outdated || failed(p.last));
+    const done = p.last && (!p.outdated || !finished(p.last));
     const long = p.name.length > 255;
     const tr = document.createElement("tr");
     const box = document.createElement("input");
     box.type = "checkbox"; box.setAttribute("aria-label", p.name);
     box.disabled = !!done || p.duplicate || long; box.checked = !box.disabled && !p.outdated;
     p.box = box; p.state = document.createElement("span");
-    const state = p.last && (finished(p.last) ? "Ya existe" : failed(p.last) ? "Falló o quedó detenido" : "En proceso en Trimble");
+    const state = p.last && (finished(p.last) ? "Ya existe" : failed(p.last) ? "Falló o quedó detenido" : "Sin terminar, en proceso o con error");
     p.state.textContent = p.duplicate ? "Nombre repetido: completa el sistema" : long ? "Nombre de más de 255 caracteres" : done ? `${state} (${p.last.tolerance} mm)` : p.outdated ? "Cambió un modelo: márcalo para crear la nueva versión" : "Pendiente";
     p.state.className = p.duplicate || long || (done && failed(p.last)) ? "bad" : "";
     [box, p.name, p.state].forEach(x => { const td = document.createElement("td"); td.append(x); tr.append(td); });
@@ -118,14 +118,15 @@ function render() {
   const old = pairs.flatMap(p => p.older || []);
   $("clean").hidden = !old.length; $("confirm").hidden = true;
   $("clean").textContent = `Borrar versiones anteriores (${old.length})`;
-  const broken = failedPairs();
+  const broken = unfinishedPairs();
   $("retry").hidden = !broken.length;
-  $("retry").textContent = `Repetir los fallidos (${broken.length})`;
+  $("retry").textContent = `Repetir los que no terminaron (${broken.length})`;
   $("outdated").hidden = !pairs.some(p => p.outdated);
   buttons();
 }
 
-const failedPairs = () => pairs.filter(p => p.last && !p.duplicate && failed(p.last));
+// La API no distingue un fallo reciente de un análisis en curso: esos los elige la persona.
+const unfinishedPairs = () => pairs.filter(p => p.last && !p.duplicate && !finished(p.last));
 
 function renderModels() {
   $("models").replaceChildren(...models.map(m => {
@@ -223,21 +224,29 @@ async function create(list) {
 }
 
 let selected = [], afterConfirm;
-function ask(warning, sets, action) {
+// Con «pick», cada fila lleva una casilla y solo se procesa lo marcado.
+function ask(warning, sets, action, pick) {
   selected = sets; afterConfirm = action;
   $("warning").textContent = warning;
-  $("old").replaceChildren(...sets.map(c => { const li = document.createElement("li"); li.textContent = c.name; return li; }));
+  $("old").replaceChildren(...sets.map(c => { const li = document.createElement("li"); 
+    if (!pick) { li.textContent = c.name; return li; }
+    const label = document.createElement("label"), box = document.createElement("input");
+    box.type = "checkbox"; box.checked = failed(c); box.dataset.id = c.id;
+    label.append(box, ` ${c.name} (creado hace ${Math.round((Date.now() - Date.parse(c.createdOn)) / 60000)} min, estado ${c.status})`);
+    li.append(label); return li;
+  }));
   $("confirm").hidden = false; $("no").focus();
 }
 
 async function retryFailed() {
   const problem = missing();
   if (problem) return say(problem, true);
-  const approved = new Set(selected.map(c => c.id)), names = new Set();
+  const approved = new Set([...$("old").querySelectorAll("input:checked")].map(b => b.dataset.id)), names = new Set();
+  if (!approved.size) return say("Marca los conjuntos que quieres repetir.", true);
   busy = true; buttons();
   try {
-    await loadSets();                      // solo se repite lo confirmado que siga fallido
-    for (const p of failedPairs().filter(p => approved.has(p.last.id))) {
+    await loadSets();                      // solo se repite lo confirmado que siga sin terminar
+    for (const p of unfinishedPairs().filter(p => approved.has(p.last.id))) {
       say(`Quitando el intento fallido de ${p.name}…`);
       await api("/clashsets/" + encodeURIComponent(p.last.id), undefined, "DELETE");
       names.add(p.title);
@@ -354,7 +363,7 @@ $("all").onclick = () => create(pairs.filter(p => p.box.checked));
 $("outdated").onclick = () => pairs.forEach(p => { if (p.outdated && !p.box.disabled) p.box.checked = true; });
 $("topics").onclick = prepareTopics;
 $("clean").onclick = () => ask("Se borrarán de Trimble Connect estos conjuntos, con sus choques. No se puede deshacer.", pairs.flatMap(p => p.older || []), removeOld);
-$("retry").onclick = () => ask("Se borrarán estos conjuntos fallidos y se crearán de nuevo, hasta tres a la vez.", failedPairs().map(p => p.last), retryFailed);
+$("retry").onclick = () => ask("Marca los que en Clash sets dicen «Error al procesar». Se borrarán y se crearán de nuevo, hasta tres a la vez. No marques los que sigan procesando.", unfinishedPairs().map(p => p.last), retryFailed, true);
 $("yes").onclick = () => afterConfirm();
 $("no").onclick = () => { $("confirm").hidden = true; $("refresh").focus(); };
 $("copy").onclick = () => guarded(async () => { await navigator.clipboard.writeText(pairs.map(p => p.name).join("\n")); say("Lista copiada."); });
