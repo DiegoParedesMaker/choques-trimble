@@ -45,7 +45,7 @@ summary{cursor:pointer}
 <div id="list"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/trimble-connect-workspace-api@0.3.40/dist/iife/trimbleconnect.workspace.api.js" integrity="sha384-lFiNt/56q6HnUNbuy0WHO3NP6BkQjY4EH8+5eELYVfnhkB42snRTmSa3UOAlX9gg" crossorigin="anonymous"></script>
-<script src="comun.js?v=5"></script>
+<script src="comun.js?v=6"></script>
 <script>
 "use strict";
 const NO_BUILDING = "Sin edificio en el nombre";
@@ -169,20 +169,49 @@ async function findElement(model, source) {
 const COLORS = [{ r: 230, g: 30, b: 30, a: 255 }, { r: 0, g: 90, b: 255, a: 255 }], GHOST = { r: 170, g: 175, b: 185, a: 50 };
 const resetView = () => ws.viewer.setObjectState(undefined, { visible: "reset", color: "reset" });
 
-// Cámara cerca de la zona común de los dos elementos: encuadrarlos completos aleja la vista si uno es muy largo.
-async function focus(found) {
-  const [a, b] = await Promise.all(found.map(f => attempt(async () => (await ws.viewer.getObjectBoundingBoxes(f.modelId, [f.id]))[0].boundingBox)));
-  if (!a || !b) return null;
-  const mid = {};
-  let size = 0;
-  for (const k of ["x", "y", "z"]) {
-    const low = Math.max(a.min[k], b.min[k]), high = Math.min(a.max[k], b.max[k]);
-    mid[k] = (low + high) / 2;
-    size = Math.max(size, Math.abs(high - low));
-  }
-  if (!Object.values(mid).every(Number.isFinite)) return null;
-  const d = Math.min(Math.max(size, 1.5), 5);
-  return { position: { x: mid.x + d, y: mid.y - d, z: mid.z + d }, lookAt: mid };
+const AXES = ["x", "y", "z"];
+const distance = (a, b) => Math.hypot(...AXES.map(k => a[k] - b[k]));
+const boxOf = f => attempt(async () => (await ws.viewer.getObjectBoundingBoxes(f.modelId, [f.id]))[0].boundingBox);
+
+// Punto del choque en metros: el que da Trimble si cae en la zona común de los dos elementos; si no, el medio de esa zona.
+function clashPoint(a, b, center) {
+  const zone = AXES.map(k => [Math.max(a.min[k], b.min[k]), Math.min(a.max[k], b.max[k])].sort((x, y) => x - y));
+  const point = center && AXES.map(k => center[k] / 1000);      // la API lo da en milímetros
+  const valid = point?.every((v, i) => v >= zone[i][0] - 0.5 && v <= zone[i][1] + 0.5);
+  const [x, y, z] = valid ? point : zone.map(([low, high]) => (low + high) / 2);
+  return { x, y, z };
+}
+
+// La cámara queda quieta cuando dos lecturas seguidas coinciden.
+async function settledCamera() {
+  let last;
+  return sleepUntil(async () => {
+    const camera = await attempt(() => ws.viewer.getCamera()), text = JSON.stringify(camera);
+    if (camera?.position && text === last) return camera;
+    last = text;
+  }, 4000);
+}
+
+// El visor encuadra los dos elementos y luego la cámara avanza hacia el choque sin girar.
+// Así no dependemos de cómo mide Trimble los ángulos. Devuelve false si se queda en el encuadre completo.
+async function focus(found, center, active) {
+  const [a, b] = await Promise.all(found.map(boxOf));
+  if (!active()) return false;
+  await ws.viewer.setCamera({ modelObjectIds: found.map(f => ({ modelId: f.modelId, objectRuntimeIds: [f.id] })) }, { animationTime: 0 });
+  if (!a || !b) return false;
+  await sleep(300);
+  const camera = await settledCamera();
+  if (!camera || !active()) return false;
+  const min = {}, max = {}, middle = {};
+  for (const k of AXES) { min[k] = Math.min(a.min[k], b.min[k]); max[k] = Math.max(a.max[k], b.max[k]); middle[k] = (min[k] + max[k]) / 2; }
+  const point = clashPoint(a, b, center), far = distance(camera.position, middle);
+  // Si la cámara no está cerca de las cajas, sus coordenadas no son comparables: mejor no moverla.
+  if (!(far > 0 && far < 5 * distance(min, max) + 5)) return false;
+  const near = Math.min(far, 3), position = {};
+  for (const k of AXES) position[k] = point[k] - (middle[k] - camera.position[k]) / far * near;
+  const { orthoSize, ...rest } = camera;
+  await ws.viewer.setCamera({ ...rest, position, lookAt: point, projectionType: "perspective" });
+  return true;
 }
 
 // Carga los modelos del conjunto si hace falta, colorea los dos elementos y acerca la cámara.
@@ -204,7 +233,7 @@ async function show(set, item, button) {
   const select = list => ({ modelObjectIds: list.map(f => ({ modelId: f.modelId, objectRuntimeIds: [f.id], recursive: true })) });
   const context = $("context").value;
   const others = (await ws.viewer.getModels("loaded")).filter(m => !pair.includes(m.id) && !pair.includes(m.versionId));
-  const camera = found.length === 2 ? await focus(found) : null;
+  let close = false;
   const steps = [
     resetView,
     () => ws.viewer.setSelection({ selected: true }, "remove"),   // el color de selección taparía los nuestros
@@ -212,7 +241,7 @@ async function show(set, item, button) {
     ...(found.length && context === "ghost" ? [() => ws.viewer.setObjectState(undefined, { color: GHOST })] : []),
     ...(found.length && context === "none" ? [() => ws.viewer.isolateEntities([...Map.groupBy(found, f => f.modelId)].map(([modelId, own]) => ({ modelId, entityIds: own.map(f => f.id) })))] : []),
     ...found.map(f => () => ws.viewer.setObjectState(select([f]), { color: f.color })),
-    ...(found.length ? [() => ws.viewer.setCamera(camera || select(found))] : []),
+    ...(found.length ? [async () => { close = await focus(found, item.center, () => turn === current); }] : []),
   ];
   for (const step of steps) {
     if (turn !== current) return;
@@ -225,7 +254,7 @@ async function show(set, item, button) {
       dot.style.background = `rgb(${f.color.r},${f.color.g},${f.color.b})`;
       return element("p", "", dot, `${red ? "Rojo" : "Azul"}: ${f.name}`);
     }));
-    return say(found.length === 2 ? `${title}: los dos elementos están en rojo y azul.` : `${title}: solo se encontró uno de los dos elementos.`, found.length < 2);
+    return say(found.length === 2 ? `${title}: los dos elementos están en rojo y azul.${close ? "" : " No se pudo acercar la cámara al punto exacto."}` : `${title}: solo se encontró uno de los dos elementos.`, found.length < 2);
   }
   if (!item.center) throw new Error(`${title}: los modelos están cargados, pero el visor no reconoció los elementos`);
   // El ejemplo de la API da el centro en milímetros; la cámara usa metros.
