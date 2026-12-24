@@ -20,7 +20,7 @@ summary{cursor:pointer}
 .filters{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 8px}.filters label{flex:1 1 150px;font-weight:600}
 .filters input,.filters select{display:block;width:100%;box-sizing:border-box;font:inherit;padding:5px;border:1px solid #6a6e79;border-radius:3px;background:#fff}
 .discipline:not(:has(.set:not([hidden]))),.building:not(:has(.set:not([hidden]))){display:none}
-#refresh{font:inherit;padding:7px 12px;margin:0 0 8px;border:1px solid #0063a3;border-radius:3px;background:#fff;color:#0063a3;cursor:pointer}
+#refresh,#reveal{font:inherit;padding:7px 12px;margin:0 8px 8px 0;border:1px solid #0063a3;border-radius:3px;background:#fff;color:#0063a3;cursor:pointer}
 :focus-visible{outline:3px solid #fbad26;outline-offset:1px}
 .bad,.bad .count{color:#ab1f26}
 </style>
@@ -36,6 +36,8 @@ summary{cursor:pointer}
   <label>Buscar en el nombre <input type="search" id="search" placeholder="HSA, desagües, torre 1…"></label>
 </div>
 <p>Son menores los choques contra losas o suelos del modelo de estructura (EST). Los suelos de acabados siguen como choques normales.</p>
+<label><input type="checkbox" id="isolate" checked> Ocultar lo demás al ubicar un choque</label>
+<button id="reveal" class="sec">Mostrar todo</button>
 <div id="list"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/trimble-connect-workspace-api@0.3.40/dist/iife/trimbleconnect.workspace.api.js" integrity="sha384-lFiNt/56q6HnUNbuy0WHO3NP6BkQjY4EH8+5eELYVfnhkB42snRTmSa3UOAlX9gg" crossorigin="anonymous"></script>
@@ -112,7 +114,7 @@ function setRow(set) {
           const b = element("button", "item", `${x.label || i + 1}: ${x.elementName1 || x.elementType1} / ${x.elementName2 || x.elementType2}`, ...(x.minor ? [element("span", "tag", "Menor")] : []));
           buttons.push([b, x]);
           b.type = "button"; b.setAttribute("aria-pressed", "false");
-          b.onclick = () => guarded(() => show(x, b));
+          b.onclick = () => guarded(() => show(set, x, b));
           return b;
         }), items.length < set.count ? `Trimble entregó ${items.length} de ${set.count} choques.` : "");
         applyFilters();
@@ -122,23 +124,74 @@ function setRow(set) {
   return row;
 }
 
-// Selecciona los dos elementos del choque y acerca la cámara.
-async function show(item, button) {
-  const loaded = await ws.viewer.getModels("loaded"), found = [];
-  for (const source of [item.sourceId1, item.sourceId2]) {
-    const model = loaded.find(m => [m.versionId, m.id].includes(source.versionId));
-    const [id] = model ? await ws.viewer.convertToObjectRuntimeIds(model.id, [source.sourceId]) : [];
-    if (id != null) found.push({ modelId: model.id, objectRuntimeIds: [id] });
+const sleepUntil = async (test, ms) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(500)) { const x = await test(); if (x) return x; } };
+const attempt = async fn => { try { return await fn(); } catch { return undefined; } };
+let current = 0;                          // si se pulsa otro choque, el anterior deja de mover el visor
+
+// GUID de IFC (22 caracteres) a su forma larga. La API de choques da la corta y el visor documenta la larga.
+function longGuid(id) {
+  const chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
+  if (!/^[0-3][0-9A-Za-z_$]{21}$/.test(id)) return id;
+  const hex = [...id].reduce((n, c) => n * 64n + BigInt(chars.indexOf(c)), 0n).toString(16).padStart(32, "0");
+  return hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
+}
+
+const loadedModel = async version => (await ws.viewer.getModels("loaded")).find(m => m.versionId === version || m.id === version);
+
+async function loadModel(set, version) {
+  const ready = await loadedModel(version);
+  if (ready) return ready;
+  const file = set.files?.[set.models?.indexOf(version)], known = models.find(m => m.versionId === version || m.id === version || m.id === file);
+  const ids = [...new Set([known?.id, file, version].filter(Boolean))];
+  for (const id of ids) {
+    await attempt(() => ws.viewer.toggleModelVersion({ id, versionId: version }, true, false));
+    const model = await sleepUntil(() => loadedModel(version), id === ids.at(-1) ? LOAD_WAIT : LOAD_WAIT / 3);
+    if (model) return model;
   }
-  if (!found.length) return say("No se encontraron los elementos. Carga en el visor los modelos de este conjunto, en la misma versión.", true);
-  await ws.viewer.setSelection({ modelObjectIds: found }, "set");
-  await ws.viewer.setCamera({ modelObjectIds: found });
+  throw new Error(`No se pudo cargar ${known?.name || "uno de los modelos"} en la versión que se analizó. Actívalo en el panel de modelos de Trimble y vuelve a pulsar el choque.`);
+}
+const LOAD_WAIT = 60000;
+
+async function findElement(model, source) {
+  return sleepUntil(async () => {
+    for (const modelId of new Set([model.versionId, model.id]))
+      for (const guid of new Set([source.sourceId, longGuid(source.sourceId)])) {
+        const ids = await attempt(() => ws.viewer.convertToObjectRuntimeIds(modelId, [guid]));
+        if (ids?.[0] != null) return { modelId, id: ids[0] };
+      }
+  }, 5000);
+}
+
+// Carga los modelos del conjunto si hace falta, aísla los dos elementos y acerca la cámara.
+async function show(set, item, button) {
+  const turn = ++current, title = `${set.name} › ${item.label || "choque"}`;
   document.querySelectorAll(".item[aria-pressed=true]").forEach(b => b.setAttribute("aria-pressed", "false"));
   button.setAttribute("aria-pressed", "true");
-  say(found.length === 2 ? "Los dos elementos del choque están seleccionados en el visor." : "Solo se encontró uno de los dos elementos; revisa que ambos modelos estén cargados.", found.length < 2);
+  say(`${title}: cargando los modelos…`);
+  const found = [];
+  for (const source of [item.sourceId1, item.sourceId2]) {
+    const model = await loadModel(set, source.versionId);
+    if (turn !== current) return;
+    const element = await findElement(model, source);
+    if (turn !== current) return;
+    if (element) found.push(element);
+  }
+  if (found.length) {
+    const selector = { modelObjectIds: found.map(f => ({ modelId: f.modelId, objectRuntimeIds: [f.id] })) };
+    await ws.viewer.setSelection(selector, "set");
+    if ($("isolate").checked) await ws.viewer.isolateEntities([...Map.groupBy(found, f => f.modelId)].map(([modelId, own]) => ({ modelId, entityIds: own.map(f => f.id) })));
+    await ws.viewer.setCamera(selector);
+    return say(found.length === 2 ? `${title}: los dos elementos están seleccionados.` : `${title}: solo se encontró uno de los dos elementos.`, found.length < 2);
+  }
+  if (!item.center) throw new Error(`${title}: los modelos están cargados, pero el visor no reconoció los elementos`);
+  // El ejemplo de la API da el centro en milímetros; la cámara usa metros.
+  const [x, y, z] = ["x", "y", "z"].map(k => item.center[k] / 1000);
+  await ws.viewer.setCamera({ position: { x: x + 3, y: y - 3, z: z + 3 }, lookAt: { x, y, z } });
+  say(`${title}: el visor no reconoció los elementos; la cámara se acercó al punto del choque.`, true);
 }
 
 const onReady = () => guarded(classify);
+$("reveal").onclick = () => guarded(async () => { if (ws) await ws.viewer.setObjectState(undefined, { visible: "reset" }); });
 $("view").onchange = $("search").oninput = applyFilters;
 $("refresh").onclick = () => guarded(async () => {
   if (!ws) return;
