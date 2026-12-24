@@ -56,6 +56,7 @@ function isMinor(set, item) {
     const byOrder = / VS \S+ - /.test(norm(set.name)) ? codesOf(set)[(set.models || []).indexOf(version)] : undefined;
     const code = (model && (model.code || parse(model.name).code)) || byOrder;
     if (code && code !== MINOR.discipline) return false;
+    if (!code && codesOf(set).includes("ARQ")) return false;       // podría ser un suelo de acabados
     return MINOR.types.test(type) || (code === MINOR.discipline && MINOR.names.test(name) && !MINOR.never.test(type));
   });
 }
