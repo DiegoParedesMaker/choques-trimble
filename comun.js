@@ -1,5 +1,22 @@
 "use strict";
 // Código compartido por index.html (crear) y edificios.html (consultar).
+
+// Subir a la vez aquí, en version.json y en el «comun.js?v=» de las dos páginas.
+const VERSION = "4";
+
+// GitHub Pages deja la página 10 minutos en caché: si hay una versión nueva, se recarga con otra dirección.
+async function checkVersion() {
+  document.body.append(Object.assign(document.createElement("p"), { id: "version", textContent: `Versión ${VERSION}` }));
+  try {
+    const { version } = await (await fetch("version.json?t=" + Date.now(), { cache: "no-store" })).json();
+    const url = new URL(location.href);
+    if (version === VERSION || url.searchParams.get("v") === version) return true;
+    url.searchParams.set("v", version);
+    location.replace(url);
+    return false;
+  } catch { return true; }                 // sin esa comprobación, se sigue con la versión cargada
+}
+
 // Excepciones a la nomenclatura. Ampliar aquí si aparecen otras.
 const DISCIPLINE = { E: "EST" };          // NNNN-E-… (código de una letra)
 const BUILDING = { COM: "COMUNAL", T: "TORRE" };     // abreviaturas del edificio

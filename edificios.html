@@ -41,7 +41,7 @@ summary{cursor:pointer}
 <div id="list"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/trimble-connect-workspace-api@0.3.40/dist/iife/trimbleconnect.workspace.api.js" integrity="sha384-lFiNt/56q6HnUNbuy0WHO3NP6BkQjY4EH8+5eELYVfnhkB42snRTmSa3UOAlX9gg" crossorigin="anonymous"></script>
-<script src="comun.js?v=3"></script>
+<script src="comun.js?v=4"></script>
 <script>
 "use strict";
 const NO_BUILDING = "Sin edificio en el nombre";
@@ -200,6 +200,7 @@ $("refresh").onclick = () => guarded(async () => {
 });
 
 guarded(async () => {
+  if (!await checkVersion()) return;
   if (window.parent === window) return say("Abre esta página desde el visor 3D de Trimble Connect.", true);
   await connect();
   models = await ws.viewer.getModels();
