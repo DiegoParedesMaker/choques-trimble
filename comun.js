@@ -36,6 +36,41 @@ function setBuilding(name) {
   return tokens ? building(tokens.at(-1)) : "Sin edificio en el nombre";
 }
 
+// Regla de choques menores: un elemento de estructura que sea losa o suelo (normalmente, pases de tubería).
+// Lo que no se pueda identificar sigue como choque normal.
+const MINOR = {
+  discipline: "EST",
+  types: /^IFCSLAB/,
+  names: /(^|[^A-Z])(FLOOR|SUELO|LOSA|SLAB|ENTREPISO)/,
+  never: /BEAM|COLUMN|WALL|FOOTING|PILE|STAIR|RAMP|MEMBER|REINFORC/   // el nombre no basta para estos tipos
+};
+const codesOf = set => norm(set.name).split(" VS ").map(s => s.match(/^\p{L}+/u)?.[0]);
+const mayHaveMinor = set => set.count > 0 && codesOf(set).includes(MINOR.discipline);
+
+function isMinor(set, item) {
+  if (!mayHaveMinor(set)) return false;
+  return [1, 2].some(n => {
+    const version = item[`sourceId${n}`]?.versionId, type = norm(item[`elementType${n}`] || ""), name = norm(item[`elementName${n}`] || "");
+    const model = models.find(m => m.versionId === version || m.id === version);
+    // En los conjuntos de esta extensión, el orden de los modelos es el del nombre.
+    const byOrder = / VS \S+ - /.test(norm(set.name)) ? codesOf(set)[(set.models || []).indexOf(version)] : undefined;
+    const code = (model && (model.code || parse(model.name).code)) || byOrder;
+    if (code && code !== MINOR.discipline) return false;
+    return MINOR.types.test(type) || (code === MINOR.discipline && MINOR.names.test(name) && !MINOR.never.test(type));
+  });
+}
+
+let itemCache = new Map();
+function itemsOf(set) {
+  if (!itemCache.has(set.id)) {
+    const loading = api(`/clashsets/${encodeURIComponent(set.id)}/items`).then(items => (items || []).map(x => ({ ...x, minor: isMinor(set, x) })));
+    loading.catch(() => itemCache.delete(set.id));
+    itemCache.set(set.id, loading);
+  }
+  return itemCache.get(set.id);
+}
+const countMinor = async set => mayHaveMinor(set) ? (await itemsOf(set)).filter(x => x.minor).length : 0;
+
 const $ = id => document.getElementById(id);
 const say = (text, bad) => { $("status").textContent = text; $("status").className = bad ? "bad" : ""; };
 let ws, project, token, apiBase, topicBase, existing = [], ready = false;
@@ -70,6 +105,7 @@ async function findRegion() {
 }
 
 async function loadSets() {
+  itemCache = new Map();
   existing = await api("/clashsets?projectId=" + encodeURIComponent(project.id));
   render();
 }

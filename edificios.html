@@ -14,7 +14,12 @@ summary{cursor:pointer}
 .set{padding-left:12px;border-bottom:1px solid #e0e1e9}.set>summary{padding:6px 0;overflow-wrap:anywhere}
 .count{display:block;font-size:12px;color:#585c65;padding-left:14px}
 .item{display:block;width:100%;text-align:left;font:inherit;font-size:13px;padding:6px 14px;border:0;border-top:1px solid #f1f1f6;background:#fff;color:#0063a3;cursor:pointer;overflow-wrap:anywhere}
+[hidden]{display:none!important}
 .item[aria-pressed=true]{background:#dcedf9}
+.tag{font-size:11px;padding:1px 6px;margin-left:6px;border-radius:8px;background:#e0e1e9;color:#252a2e}
+.filters{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 8px}.filters label{flex:1 1 150px;font-weight:600}
+.filters input,.filters select{display:block;width:100%;box-sizing:border-box;font:inherit;padding:5px;border:1px solid #6a6e79;border-radius:3px;background:#fff}
+.discipline:not(:has(.set:not([hidden]))),.building:not(:has(.set:not([hidden]))){display:none}
 #refresh{font:inherit;padding:7px 12px;margin:0 0 8px;border:1px solid #0063a3;border-radius:3px;background:#fff;color:#0063a3;cursor:pointer}
 :focus-visible{outline:3px solid #fbad26;outline-offset:1px}
 .bad,.bad .count{color:#ab1f26}
@@ -24,17 +29,24 @@ summary{cursor:pointer}
 <h1>Choques por edificio</h1>
 <p id="status" role="status">Conectando…</p>
 <button id="refresh">Actualizar conjuntos</button>
+<div class="filters">
+  <label>Mostrar
+    <select id="view"><option value="main">Choques por resolver</option><option value="minor">Solo menores</option><option value="all">Todos</option></select>
+  </label>
+  <label>Buscar en el nombre <input type="search" id="search" placeholder="HSA, desagües, torre 1…"></label>
+</div>
+<p>Se clasifican como menores los choques de EST contra losas o suelos. Trimble los conserva.</p>
 <div id="list"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/trimble-connect-workspace-api@0.3.40/dist/iife/trimbleconnect.workspace.api.js" integrity="sha384-lFiNt/56q6HnUNbuy0WHO3NP6BkQjY4EH8+5eELYVfnhkB42snRTmSa3UOAlX9gg" crossorigin="anonymous"></script>
-<script src="comun.js?v=1"></script>
+<script src="comun.js?v=2"></script>
 <script>
 "use strict";
 const NO_BUILDING = "Sin edificio en el nombre";
 const compare = (a, b) => a.localeCompare(b, "es", { numeric: true });
 const discipline = name => norm(name).match(/^\p{L}+/u)?.[0] || "OTROS";
 const element = (tag, className, ...children) => { const e = document.createElement(tag); e.className = className; e.append(...children); return e; };
-let models = [];
+let models = [], rows = [];
 
 // El edificio sale del nombre del conjunto; si no lo trae, de sus modelos.
 function buildingOf(set) {
@@ -52,15 +64,40 @@ function render() {
     d.dataset.key = key; d.open = known.has(key) ? open.has(key) : startOpen;
     return d;
   };
+  rows = [];
   const sorted = map => [...map].sort((a, b) => compare(a[0], b[0]));
   $("list").replaceChildren(...sorted(Map.groupBy(existing, buildingOf)).map(([building, sets]) =>
     group("building", building, building, sorted(Map.groupBy(sets, c => discipline(c.name))).map(([code, own]) =>
       group("discipline", `${building}|${code}`, code, own.sort((a, b) => compare(a.name, b.name)).map(setRow), true)), true)));
+  applyFilters();
+}
+
+const applyFilters = () => rows.forEach(refresh => refresh());
+
+// Uno por uno, para no saturar a Trimble; mientras tanto se muestra el total.
+async function classify() {
+  const sets = existing, pending = sets.filter(mayHaveMinor);
+  for (const [i, set] of pending.entries()) {
+    if (sets !== existing) return;
+    say(`Clasificando los choques de estructura: ${i + 1} de ${pending.length}…`);
+    set.minor = await countMinor(set);
+    applyFilters();
+  }
+  say("Abre un conjunto para ver sus choques y pulsa uno para ubicarlo en el modelo.");
 }
 
 function setRow(set) {
-  const text = finished(set) ? `${set.count} choques` : failed(set) ? "Error al procesar" : "En proceso…";
-  const row = element("details", "set" + (failed(set) ? " bad" : ""), element("summary", "", set.name, element("span", "count", text)));
+  const label = element("span", "count");
+  const row = element("details", "set" + (failed(set) ? " bad" : ""), element("summary", "", set.name, label));
+  const words = norm(`${buildingOf(set)} ${set.name}`), buttons = [];
+  rows.push(() => {
+    const view = $("view").value, minor = set.minor || 0;
+    label.textContent = !finished(set) ? (failed(set) ? "Error al procesar" : "En proceso…")
+      : mayHaveMinor(set) && set.minor === undefined ? `${set.count} choques, sin clasificar`
+      : `${set.count - minor} choques${minor ? `, ${minor} menores` : ""}`;
+    row.hidden = !words.includes(norm($("search").value)) || (view === "minor" && !minor);
+    for (const [b, x] of buttons) b.hidden = view !== "all" && x.minor !== (view === "minor");
+  });
   row.dataset.key = set.id;
   if (!(set.count > 0)) return row;
   const box = element("div", "", "Cargando choques…");
@@ -70,13 +107,15 @@ function setRow(set) {
     row.dataset.loaded = "1";
     guarded(async () => {
       try {
-        const items = await api(`/clashsets/${encodeURIComponent(set.id)}/items`);
+        const items = await itemsOf(set);
         box.replaceChildren(...items.map((x, i) => {
-          const b = element("button", "item", `${x.label || i + 1}: ${x.elementName1 || x.elementType1} / ${x.elementName2 || x.elementType2}`);
+          const b = element("button", "item", `${x.label || i + 1}: ${x.elementName1 || x.elementType1} / ${x.elementName2 || x.elementType2}`, ...(x.minor ? [element("span", "tag", "Menor")] : []));
+          buttons.push([b, x]);
           b.type = "button"; b.setAttribute("aria-pressed", "false");
           b.onclick = () => guarded(() => show(x, b));
           return b;
         }), items.length < set.count ? `Trimble entregó ${items.length} de ${set.count} choques.` : "");
+        applyFilters();
       } catch (e) { delete row.dataset.loaded; row.open = false; throw e; }
     });
   };
@@ -99,11 +138,12 @@ async function show(item, button) {
   say(found.length === 2 ? "Los dos elementos del choque están seleccionados en el visor." : "Solo se encontró uno de los dos elementos; revisa que ambos modelos estén cargados.", found.length < 2);
 }
 
-const onReady = () => say("Abre un conjunto para ver sus choques y pulsa uno para ubicarlo en el modelo.");
+const onReady = () => guarded(classify);
+$("view").onchange = $("search").oninput = applyFilters;
 $("refresh").onclick = () => guarded(async () => {
   if (!ws) return;
   await requestAccess();
-  if (ready) { models = await ws.viewer.getModels(); await loadSets(); say("Conjuntos actualizados."); }
+  if (ready) { models = await ws.viewer.getModels(); await loadSets(); await classify(); }
 });
 
 guarded(async () => {

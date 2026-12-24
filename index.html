@@ -57,7 +57,7 @@ button.sec{background:#fff;color:#0063a3}button:disabled{opacity:.45;cursor:defa
 </section>
 
 <script src="https://cdn.jsdelivr.net/npm/trimble-connect-workspace-api@0.3.40/dist/iife/trimbleconnect.workspace.api.js" integrity="sha384-lFiNt/56q6HnUNbuy0WHO3NP6BkQjY4EH8+5eELYVfnhkB42snRTmSa3UOAlX9gg" crossorigin="anonymous"></script>
-<script src="comun.js?v=1"></script>
+<script src="comun.js?v=2"></script>
 <script>
 "use strict";
 function makePairs(models, excluded) {
@@ -254,7 +254,7 @@ async function removeOld() {
 }
 
 // Una incidencia por conjunto con choques. Se reconoce por el título, y al actualizar solo cambia su línea «[Choques]».
-const summary = c => `[Choques] ${c.count} choques, tolerancia ${c.tolerance} mm, conjunto «${c.name}».`;
+const summary = (c, minor) => `[Choques] ${c.count - minor} choques${minor ? ` (aparte, ${minor} menores contra losas o suelos)` : ""}, tolerancia ${c.tolerance} mm, conjunto «${c.name}».`;
 const describe = (old, line) => /^\[Choques\].*$/m.test(old || "") ? old.replace(/^\[Choques\].*$/m, () => line) : [line, old].filter(Boolean).join("\n\n");
 const TOPIC_FIELDS = ["topic_type", "topic_status", "reference_links", "title", "priority", "index", "labels", "assigned_to", "assigned_to_uuid", "assignees", "stage", "due_date", "marker", "bim_snippet"];
 
@@ -277,9 +277,9 @@ async function planTopics() {
   await loadSets();
   const topics = await readTopics(), plan = [];
   for (const p of pairs.filter(p => p.last && finished(p.last))) {
-    const found = topics.filter(t => norm(t.title) === norm(p.title)), line = summary(p.last);
-    if (!found.length && p.last.count > 0) plan.push({ name: `Crear: ${p.title} (${p.last.count} choques)`, title: p.title, line, building: p.a.building });
-    for (const t of found) if (!(t.description || "").includes(line)) plan.push({ name: `Actualizar: ${t.title} (${p.last.count} choques)`, topic: t, line });
+    const found = topics.filter(t => norm(t.title) === norm(p.title)), minor = await countMinor(p.last), count = p.last.count - minor, line = summary(p.last, minor);
+    if (!found.length && count > 0) plan.push({ name: `Crear: ${p.title} (${count} choques)`, title: p.title, line, building: p.a.building });
+    for (const t of found) if (!(t.description || "").includes(line)) plan.push({ name: `Actualizar: ${t.title} (${count} choques)`, topic: t, line });
   }
   return plan;
 }
