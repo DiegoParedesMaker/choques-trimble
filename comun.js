@@ -2,10 +2,11 @@
 // Código compartido por index.html (crear) y edificios.html (consultar).
 
 // Subir a la vez aquí, en version.json y en el «comun.js?v=» de las dos páginas.
-const VERSION = "6";
+const VERSION = "7";
 
 // GitHub Pages deja la página 10 minutos en caché: si hay una versión nueva, se recarga con otra dirección.
 async function checkVersion() {
+  $("status").dataset.version = VERSION;   // siempre visible, también en las capturas
   document.body.append(Object.assign(document.createElement("p"), { id: "version", textContent: `Versión ${VERSION}` }));
   try {
     const { version } = await (await fetch("version.json?t=" + Date.now(), { cache: "no-store" })).json();

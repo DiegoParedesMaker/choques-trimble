@@ -17,6 +17,7 @@ button.sec{background:#fff;color:#0063a3}button:disabled{opacity:.45;cursor:defa
 :focus-visible{outline:3px solid #fbad26;outline-offset:1px}
 #old label{font-weight:400;margin:0}#status{position:sticky;top:0;z-index:1;margin:0 0 8px;padding:8px;background:#e8f1f8;border-left:4px solid #0063a3;overflow-wrap:anywhere}#status.bad{background:#fbeaea;border-color:#ab1f26}
 .bad{color:#ab1f26;font-weight:600}.ok{color:#006638}[hidden]{display:none!important}
+#status[data-version]::after{content:" (v" attr(data-version) ")";color:#585c65;font-size:11px}
 </style>
 </head>
 <body>
@@ -57,7 +58,7 @@ button.sec{background:#fff;color:#0063a3}button:disabled{opacity:.45;cursor:defa
 </section>
 
 <script src="https://cdn.jsdelivr.net/npm/trimble-connect-workspace-api@0.3.40/dist/iife/trimbleconnect.workspace.api.js" integrity="sha384-lFiNt/56q6HnUNbuy0WHO3NP6BkQjY4EH8+5eELYVfnhkB42snRTmSa3UOAlX9gg" crossorigin="anonymous"></script>
-<script src="comun.js?v=6"></script>
+<script src="comun.js?v=7"></script>
 <script>
 "use strict";
 function makePairs(models, excluded) {
