@@ -37,7 +37,12 @@ summary{cursor:pointer}
   </label>
   <label>Buscar en el nombre <input type="search" id="search" placeholder="HSA, desagües, torre 1…"></label>
 </div>
-<p>Son menores, contra el modelo de estructura (EST): cualquier elemento en losas o suelos, y los aparatos (cajas, luminarias, tomas) en muros. Las tuberías en muros y los suelos de acabados siguen como choques normales.</p>
+<details><summary>Qué se considera menor</summary><ul>
+  <li>Cualquier elemento contra losas o suelos de la estructura (EST).</li>
+  <li>Aparatos (cajas, luminarias, tomas) contra muros de la estructura.</li>
+  <li>Tuberías que entran hasta 2 cm en un muro de la estructura.</li>
+  <li>Tuberías embebidas en concreto que se superponen hasta 2 cm con otra. Se toma como embebida la que también choca con una losa o un muro de la estructura.</li>
+</ul><p>Si una tubería atraviesa a la otra o al muro, o si falta un dato, sigue como choque normal. Entre 1 y 2 cm hace falta tener los modelos cargados para medir el tubo.</p></details>
 <div class="filters"><label>Al pulsar un choque
   <select id="context"><option value="ghost">Ver los dos modelos transparentes</option><option value="full">Ver los dos modelos con sus colores</option><option value="none">Ver solo los dos elementos</option></select>
 </label></div>
@@ -46,7 +51,7 @@ summary{cursor:pointer}
 <div id="list"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/trimble-connect-workspace-api@0.3.40/dist/iife/trimbleconnect.workspace.api.js" integrity="sha384-lFiNt/56q6HnUNbuy0WHO3NP6BkQjY4EH8+5eELYVfnhkB42snRTmSa3UOAlX9gg" crossorigin="anonymous"></script>
-<script src="comun.js?v=8"></script>
+<script src="comun.js?v=9"></script>
 <script>
 "use strict";
 const NO_BUILDING = "Sin edificio en el nombre";
@@ -86,7 +91,7 @@ async function classify() {
   const sets = existing, pending = sets.filter(mayHaveMinor);
   for (const [i, set] of pending.entries()) {
     if (sets !== existing) return;
-    say(`Clasificando los choques de estructura: ${i + 1} de ${pending.length}…`);
+    say(`Clasificando los choques: ${i + 1} de ${pending.length}…`);
     set.minor = await countMinor(set);
     applyFilters();
   }
@@ -116,7 +121,7 @@ function setRow(set) {
       try {
         const items = await itemsOf(set);
         box.replaceChildren(...items.map((x, i) => {
-          const b = element("button", "item", `${x.label || i + 1}: ${x.elementName1 || x.elementType1} / ${x.elementName2 || x.elementType2}`, ...(x.minor ? [element("span", "tag", "Menor")] : []));
+          const b = element("button", "item", `${x.label || i + 1}: ${x.elementName1 || x.elementType1} / ${x.elementName2 || x.elementType2}`, ...(Number(x.distance) ? [element("span", "tag", `${Math.round(Math.abs(x.distance))} mm`)] : []), ...(x.minor ? [element("span", "tag", "Menor")] : []));
           buttons.push([b, x]);
           b.type = "button"; b.setAttribute("aria-pressed", "false");
           b.onclick = () => guarded(() => show(set, x, b));
@@ -130,18 +135,7 @@ function setRow(set) {
 }
 
 const sleepUntil = async (test, ms) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(500)) { const x = await test(); if (x) return x; } };
-const attempt = async fn => { try { return await fn(); } catch { return undefined; } };
 let current = 0;                          // si se pulsa otro choque, el anterior deja de mover el visor
-
-// GUID de IFC (22 caracteres) a su forma larga. La API de choques da la corta y el visor documenta la larga.
-function longGuid(id) {
-  const chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
-  if (!/^[0-3][0-9A-Za-z_$]{21}$/.test(id)) return id;
-  const hex = [...id].reduce((n, c) => n * 64n + BigInt(chars.indexOf(c)), 0n).toString(16).padStart(32, "0");
-  return hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
-}
-
-const loadedModel = async version => (await ws.viewer.getModels("loaded")).find(m => m.versionId === version || m.id === version);
 
 async function loadModel(set, version) {
   const ready = await loadedModel(version);

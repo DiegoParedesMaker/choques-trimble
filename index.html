@@ -58,7 +58,7 @@ button.sec{background:#fff;color:#0063a3}button:disabled{opacity:.45;cursor:defa
 </section>
 
 <script src="https://cdn.jsdelivr.net/npm/trimble-connect-workspace-api@0.3.40/dist/iife/trimbleconnect.workspace.api.js" integrity="sha384-lFiNt/56q6HnUNbuy0WHO3NP6BkQjY4EH8+5eELYVfnhkB42snRTmSa3UOAlX9gg" crossorigin="anonymous"></script>
-<script src="comun.js?v=8"></script>
+<script src="comun.js?v=9"></script>
 <script>
 "use strict";
 function makePairs(models, excluded) {
@@ -280,7 +280,7 @@ async function removeOld() {
 }
 
 // Una incidencia por conjunto con choques. Se reconoce por el título, y al actualizar solo cambia su línea «[Choques]».
-const summary = (c, minor) => `[Choques] ${c.count - minor} choques${minor ? ` (aparte, ${minor} menores contra la estructura)` : ""}, tolerancia ${c.tolerance} mm, conjunto «${c.name}».`;
+const summary = (c, minor) => `[Choques] ${c.count - minor} choques${minor ? ` (aparte, ${minor} menores)` : ""}, tolerancia ${c.tolerance} mm, conjunto «${c.name}».`;
 const describe = (old, line) => /^\[Choques\].*$/m.test(old || "") ? old.replace(/^\[Choques\].*$/m, () => line) : [line, old].filter(Boolean).join("\n\n");
 const TOPIC_FIELDS = ["topic_type", "topic_status", "reference_links", "title", "priority", "index", "labels", "assigned_to", "assigned_to_uuid", "assignees", "stage", "due_date", "marker", "bim_snippet"];
 

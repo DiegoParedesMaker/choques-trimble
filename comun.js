@@ -2,7 +2,7 @@
 // Código compartido por index.html (crear) y edificios.html (consultar).
 
 // Subir a la vez aquí, en version.json y en el «comun.js?v=» de las dos páginas.
-const VERSION = "8";
+const VERSION = "9";
 
 // GitHub Pages deja la página 10 minutos en caché: si hay una versión nueva, se recarga con otra dirección.
 async function checkVersion() {
@@ -56,6 +56,7 @@ function setBuilding(name) {
 
 // Reglas de choques menores: cualquier elemento contra una losa o suelo de estructura (normalmente, pases de tubería),
 // y los aparatos (cajas, luminarias, tomas…) contra un muro de estructura, porque van apoyados o incrustados en él.
+// Los roces de tuberías se tratan aparte, en GRAZE.
 // Lo que no se pueda identificar sigue como choque normal.
 const MINOR = {
   discipline: "EST",
@@ -74,36 +75,110 @@ const DEVICE = {
   never: /TUBERIA|TUBO|PIPE|CONDUIT|DUCTO|BANDEJA|CABLE TRAY|CODO|ELBOW|INSPECCION/
 };
 const isDevice = (type, name) => DEVICE.types.test(type) || (DEVICE.generic.test(type) && DEVICE.names.test(name) && !DEVICE.never.test(name));
+// Roce de tuberías, en milímetros. Hasta SURE no hay tubo tan delgado que quede atravesado; entre SURE y MAX hay que medir el tubo.
+const GRAZE = { sure: 10, max: 20 };
+const PIPE = {
+  types: /^IFC(PIPESEGMENT|PIPEFITTING|CABLECARRIERSEGMENT|CABLECARRIERFITTING|CABLESEGMENT|CABLEFITTING|FLOWSEGMENT|FLOWFITTING)/,
+  generic: /^$|^IFCBUILDINGELEMENTPROXY/,
+  names: /(^|[^A-Z])(TUBERIA|TUBO|PIPE|CONDUIT)/,
+  never: /DUCT|BANDEJA|CABLE TRAY|CANALETA|SIFON|VALVULA|VALVE|CAJA/
+};
+const isPipe = (type, name) => (PIPE.types.test(type) || (PIPE.generic.test(type) && PIPE.names.test(name))) && !PIPE.never.test(name);
 const codesOf = set => norm(set.name).split(" VS ").map(s => s.match(/^\p{L}+/u)?.[0]);
-const mayHaveMinor = set => set.count > 0 && codesOf(set).includes(MINOR.discipline);
+const plain = s => norm(s || "").normalize("NFD").replace(/\p{M}/gu, "");        // sin tildes: «Lámpara», «Tubería»
+const typeOf = (item, n) => plain(item[`elementType${n}`]), nameOf = (item, n) => plain(item[`elementName${n}`]);
+// La API da la penetración en negativo. Sin dato (o cero) no se puede afirmar que sea un roce.
+const depthOf = item => Math.abs(Number(item.distance)) || Infinity;
 
-function isMinor(set, item) {
-  if (!mayHaveMinor(set)) return false;
-  const plain = s => norm(s || "").normalize("NFD").replace(/\p{M}/gu, "");      // sin tildes: «Lámpara», «Tubería»
-  const typeOf = n => plain(item[`elementType${n}`]), nameOf = n => plain(item[`elementName${n}`]);
-  return [1, 2].some(n => {
-    const version = item[`sourceId${n}`]?.versionId, type = typeOf(n), name = nameOf(n);
-    const model = models.find(m => m.versionId === version || m.id === version);
-    // En los conjuntos de esta extensión, el orden de los modelos es el del nombre.
-    const byOrder = / VS \S+ - /.test(norm(set.name)) ? codesOf(set)[(set.models || []).indexOf(version)] : undefined;
-    const code = (model && (model.code || parse(model.name).code)) || byOrder;
-    if (code && code !== MINOR.discipline) return false;
-    if (!code && codesOf(set).includes("ARQ")) return false;       // podría ser un suelo de acabados
-    const is = (types, names, never) => types.test(type) || (code === MINOR.discipline && names.test(name) && !never.test(type));
-    return is(MINOR.types, MINOR.names, MINOR.never)
-      || (is(MINOR.wallTypes, MINOR.wallNames, MINOR.wallNever) && isDevice(typeOf(3 - n), nameOf(3 - n)));
-  });
+// «slab» o «wall» si el elemento n del choque es una losa o un muro del modelo de estructura.
+function structural(set, item, n) {
+  if (!codesOf(set).includes(MINOR.discipline)) return undefined;
+  const version = item[`sourceId${n}`]?.versionId, type = typeOf(item, n), name = nameOf(item, n);
+  const model = models.find(m => m.versionId === version || m.id === version);
+  // En los conjuntos de esta extensión, el orden de los modelos es el del nombre.
+  const byOrder = / VS \S+ - /.test(norm(set.name)) ? codesOf(set)[(set.models || []).indexOf(version)] : undefined;
+  const code = (model && (model.code || parse(model.name).code)) || byOrder;
+  if (code && code !== MINOR.discipline) return undefined;
+  if (!code && codesOf(set).includes("ARQ")) return undefined;     // podría ser un suelo de acabados
+  const is = (types, names, never) => types.test(type) || (code === MINOR.discipline && names.test(name) && !never.test(type));
+  return is(MINOR.types, MINOR.names, MINOR.never) ? "slab" : is(MINOR.wallTypes, MINOR.wallNames, MINOR.wallNever) ? "wall" : undefined;
 }
 
-let itemCache = new Map();
-function itemsOf(set) {
-  if (!itemCache.has(set.id)) {
-    const loading = api(`/clashsets/${encodeURIComponent(set.id)}/items`).then(items => (items || []).map(x => ({ ...x, minor: isMinor(set, x) })));
-    loading.catch(() => itemCache.delete(set.id));
-    itemCache.set(set.id, loading);
+const attempt = async fn => { try { return await fn(); } catch { return undefined; } };
+// GUID de IFC (22 caracteres) a su forma larga. La API de choques da la corta y el visor documenta la larga.
+function longGuid(id) {
+  const chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
+  if (!/^[0-3][0-9A-Za-z_$]{21}$/.test(id)) return id;
+  const hex = [...id].reduce((n, c) => n * 64n + BigInt(chars.indexOf(c)), 0n).toString(16).padStart(32, "0");
+  return hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
+}
+
+const loadedModel = async version => (await ws.viewer.getModels("loaded")).find(m => m.versionId === version || m.id === version);
+
+// Grosor aproximado en milímetros (lado menor de la caja del elemento). Solo si su modelo está cargado en el visor.
+async function thickness(source) {
+  const model = await attempt(() => loadedModel(source.versionId));
+  if (!model) return undefined;
+  for (const modelId of new Set([model.versionId, model.id]))
+    for (const guid of new Set([source.sourceId, longGuid(source.sourceId)])) {
+      const id = (await attempt(() => ws.viewer.convertToObjectRuntimeIds(modelId, [guid])))?.[0];
+      const box = id != null && (await attempt(() => ws.viewer.getObjectBoundingBoxes(modelId, [id])))?.[0]?.boundingBox;
+      const size = box && Math.min(...["x", "y", "z"].map(k => box.max[k] - box.min[k])) * 1000;
+      if (size >= 5 && size <= 1000) return size;
+    }
+  return undefined;
+}
+
+// Un roce llega hasta 2 cm y no alcanza el grosor de los tubos: si lo alcanza, uno pudo atravesar al otro.
+async function isGraze(item, pipes) {
+  const depth = depthOf(item);
+  if (depth <= GRAZE.sure) return true;
+  if (depth > GRAZE.max) return false;
+  for (const n of pipes) if (!((await thickness(item[`sourceId${n}`])) > depth)) return false;
+  return true;
+}
+
+let rawCache = new Map(), itemCache = new Map(), embeddedCache = new Map();
+function cached(cache, key, load) {
+  if (!cache.has(key)) {
+    const loading = load();
+    loading.catch(() => cache.delete(key));
+    cache.set(key, loading);
   }
-  return itemCache.get(set.id);
+  return cache.get(key);
 }
+const rawItems = set => cached(rawCache, set.id, async () => (await api(`/clashsets/${encodeURIComponent(set.id)}/items`)) || []);
+
+// Trimble no dice si un tubo va embebido. Se toma como embebido el que también entra en una losa o un muro, según los conjuntos contra EST.
+const embedded = version => cached(embeddedCache, version, async () => {
+  const ids = new Set();
+  for (const set of existing.filter(s => finished(s) && s.models?.includes(version) && codesOf(s).includes(MINOR.discipline)))
+    for (const item of await attempt(() => rawItems(set)) || [])
+      for (const n of [1, 2]) {
+        const source = item[`sourceId${n}`], depth = depthOf(item);
+        if (source?.versionId === version && Number.isFinite(depth) && depth > GRAZE.sure && structural(set, item, 3 - n)) ids.add(source.sourceId);
+      }
+  return ids;
+});
+
+async function isMinor(set, item) {
+  const pipe = n => isPipe(typeOf(item, n), nameOf(item, n));
+  for (const n of [1, 2]) {
+    const kind = structural(set, item, n), other = 3 - n;
+    if (kind === "slab") return true;
+    if (kind === "wall") return isDevice(typeOf(item, other), nameOf(item, other)) || (pipe(other) && await isGraze(item, [other]));
+  }
+  if (!pipe(1) || !pipe(2) || depthOf(item) > GRAZE.max) return false;
+  for (const n of [1, 2]) if (!(await embedded(item[`sourceId${n}`].versionId)).has(item[`sourceId${n}`].sourceId)) return false;
+  return isGraze(item, [1, 2]);
+}
+
+const itemsOf = set => cached(itemCache, set.id, async () => {
+  const items = [];
+  for (const x of await rawItems(set)) items.push({ ...x, minor: await isMinor(set, x) });
+  return items;
+});
+const mayHaveMinor = set => set.count > 0;
 const countMinor = async set => mayHaveMinor(set) ? (await itemsOf(set)).filter(x => x.minor).length : 0;
 
 const $ = id => document.getElementById(id);
@@ -140,7 +215,7 @@ async function findRegion() {
 }
 
 async function loadSets() {
-  itemCache = new Map();
+  rawCache = new Map(); itemCache = new Map(); embeddedCache = new Map();
   existing = await api("/clashsets?projectId=" + encodeURIComponent(project.id));
   render();
 }
