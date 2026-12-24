@@ -37,7 +37,7 @@ summary{cursor:pointer}
   </label>
   <label>Buscar en el nombre <input type="search" id="search" placeholder="HSA, desagües, torre 1…"></label>
 </div>
-<p>Son menores los choques contra losas o suelos del modelo de estructura (EST). Los suelos de acabados siguen como choques normales.</p>
+<p>Son menores, contra el modelo de estructura (EST): cualquier elemento en losas o suelos, y los aparatos (cajas, luminarias, tomas) en muros. Las tuberías en muros y los suelos de acabados siguen como choques normales.</p>
 <div class="filters"><label>Al pulsar un choque
   <select id="context"><option value="ghost">Ver los dos modelos transparentes</option><option value="full">Ver los dos modelos con sus colores</option><option value="none">Ver solo los dos elementos</option></select>
 </label></div>
@@ -46,7 +46,7 @@ summary{cursor:pointer}
 <div id="list"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/trimble-connect-workspace-api@0.3.40/dist/iife/trimbleconnect.workspace.api.js" integrity="sha384-lFiNt/56q6HnUNbuy0WHO3NP6BkQjY4EH8+5eELYVfnhkB42snRTmSa3UOAlX9gg" crossorigin="anonymous"></script>
-<script src="comun.js?v=7"></script>
+<script src="comun.js?v=8"></script>
 <script>
 "use strict";
 const NO_BUILDING = "Sin edificio en el nombre";
@@ -195,7 +195,7 @@ async function show(set, item, button) {
     pair.push(model.id, model.versionId);
     const element = await findElement(model, source);
     if (turn !== current) return;
-    if (element) found.push({ ...element, color: COLORS[i], name: item[`elementName${i + 1}`] || item[`elementType${i + 1}`] || "Sin nombre" });
+    if (element) found.push({ ...element, color: COLORS[i], name: [item[`elementName${i + 1}`], item[`elementType${i + 1}`]].filter(Boolean).join(" · ") || "Sin nombre" });
   }
   const select = list => ({ modelObjectIds: list.map(f => ({ modelId: f.modelId, objectRuntimeIds: [f.id], recursive: true })) });
   const context = $("context").value;

@@ -2,7 +2,7 @@
 // Código compartido por index.html (crear) y edificios.html (consultar).
 
 // Subir a la vez aquí, en version.json y en el «comun.js?v=» de las dos páginas.
-const VERSION = "7";
+const VERSION = "8";
 
 // GitHub Pages deja la página 10 minutos en caché: si hay una versión nueva, se recarga con otra dirección.
 async function checkVersion() {
@@ -54,28 +54,44 @@ function setBuilding(name) {
   return tokens ? building(tokens.at(-1)) : "Sin edificio en el nombre";
 }
 
-// Regla de choques menores: un elemento de estructura que sea losa o suelo (normalmente, pases de tubería).
+// Reglas de choques menores: cualquier elemento contra una losa o suelo de estructura (normalmente, pases de tubería),
+// y los aparatos (cajas, luminarias, tomas…) contra un muro de estructura, porque van apoyados o incrustados en él.
 // Lo que no se pueda identificar sigue como choque normal.
 const MINOR = {
   discipline: "EST",
   types: /^IFCSLAB/,
   names: /(^|[^A-Z])(FLOOR|SUELO|LOSA|SLAB|ENTREPISO)/,
-  never: /BEAM|COLUMN|WALL|FOOTING|PILE|STAIR|RAMP|MEMBER|REINFORC/   // el nombre no basta para estos tipos
+  never: /BEAM|COLUMN|WALL|FOOTING|PILE|STAIR|RAMP|MEMBER|REINFORC/,  // el nombre no basta para estos tipos
+  wallTypes: /^IFCWALL/,
+  wallNames: /(^|[^A-Z])(MURO|WALL|PANTALLA)/,
+  wallNever: /BEAM|COLUMN|SLAB|FOOTING|PILE|STAIR|RAMP|MEMBER|REINFORC/
 };
+const DEVICE = {
+  types: /^IFC(FLOWTERMINAL|LIGHTFIXTURE|LAMP|OUTLET|JUNCTIONBOX|SWITCHINGDEVICE|ELECTRICAPPLIANCE|ELECTRICDISTRIBUTION(BOARD|POINT)|SANITARYTERMINAL|WASTETERMINAL|AIRTERMINAL(?!BOX)|FIRESUPPRESSIONTERMINAL|COMMUNICATIONSAPPLIANCE|AUDIOVISUALAPPLIANCE|SENSOR|ALARM|DISTRIBUTIONCONTROLELEMENT)/,
+  // Tipos genéricos: ahí caben cajas y también codos o válvulas, así que decide el nombre.
+  generic: /^$|^IFC(BUILDINGELEMENTPROXY|FLOWFITTING|FLOWCONTROLLER|CABLECARRIERFITTING|CABLEFITTING|DISTRIBUTION(FLOW)?ELEMENT)/,
+  names: /(^|[^A-Z])(CAJA|LUMINARIA|LAMPARA|APLIQUE|TOMA|INTERRUPTOR|TABLERO|DETECTOR|SENSOR|SIRENA|ROCIADOR|SPRINKLER|SANITARIO|LAVAMANOS|LAVAPLATOS|DUCHA|JUNCTION BOX|OUTLET BOX|LIGHTING|LIGHT FIXTURE|DOWNLIGHT|RECEPTACLE|SWITCH)/,
+  never: /TUBERIA|TUBO|PIPE|CONDUIT|DUCTO|BANDEJA|CABLE TRAY|CODO|ELBOW|INSPECCION/
+};
+const isDevice = (type, name) => DEVICE.types.test(type) || (DEVICE.generic.test(type) && DEVICE.names.test(name) && !DEVICE.never.test(name));
 const codesOf = set => norm(set.name).split(" VS ").map(s => s.match(/^\p{L}+/u)?.[0]);
 const mayHaveMinor = set => set.count > 0 && codesOf(set).includes(MINOR.discipline);
 
 function isMinor(set, item) {
   if (!mayHaveMinor(set)) return false;
+  const plain = s => norm(s || "").normalize("NFD").replace(/\p{M}/gu, "");      // sin tildes: «Lámpara», «Tubería»
+  const typeOf = n => plain(item[`elementType${n}`]), nameOf = n => plain(item[`elementName${n}`]);
   return [1, 2].some(n => {
-    const version = item[`sourceId${n}`]?.versionId, type = norm(item[`elementType${n}`] || ""), name = norm(item[`elementName${n}`] || "");
+    const version = item[`sourceId${n}`]?.versionId, type = typeOf(n), name = nameOf(n);
     const model = models.find(m => m.versionId === version || m.id === version);
     // En los conjuntos de esta extensión, el orden de los modelos es el del nombre.
     const byOrder = / VS \S+ - /.test(norm(set.name)) ? codesOf(set)[(set.models || []).indexOf(version)] : undefined;
     const code = (model && (model.code || parse(model.name).code)) || byOrder;
     if (code && code !== MINOR.discipline) return false;
     if (!code && codesOf(set).includes("ARQ")) return false;       // podría ser un suelo de acabados
-    return MINOR.types.test(type) || (code === MINOR.discipline && MINOR.names.test(name) && !MINOR.never.test(type));
+    const is = (types, names, never) => types.test(type) || (code === MINOR.discipline && names.test(name) && !never.test(type));
+    return is(MINOR.types, MINOR.names, MINOR.never)
+      || (is(MINOR.wallTypes, MINOR.wallNames, MINOR.wallNever) && isDevice(typeOf(3 - n), nameOf(3 - n)));
   });
 }
 
